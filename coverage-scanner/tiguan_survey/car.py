@@ -15,6 +15,10 @@ class Unit:
     groups: bool = False      # KWP measuring groups 1-255
     seconds: int = 90         # discovery time limit for this unit
 
+    @property
+    def priority(self) -> bool:
+        return self.groups or self.target.key == "70C"
+
 
 def u(label, name, tx, rx, ranges=(), seconds=90):
     return Unit(label, name, Target("uds", tx=tx, rx=rx), tuple(ranges), False, seconds)

@@ -42,6 +42,10 @@ def write(folder: Path, baseline: dict | None, passive_reason: str) -> Path:
     readable = {k: r for k, r in latest.items() if r["status"] == "positive" and
                 (k[1][:2] in ("01", "21") or (k[1].startswith("22") and not k[1].startswith("22f1")))
                 and not (k[1][:2] == "01" and int(k[1][2:4], 16) % 0x20 == 0)}
+    for joined, item in items.items():                         # Atlas has these; the survey did not repeat them
+        key = tuple(joined.split(":"))
+        if item["answered"] and key[0] in BY_KEY and key not in readable and re.match(r"01|22(?!f1)", key[1]):
+            readable[key] = {"unit_name": BY_KEY[key[0]].name, "reply": "", "seq": ""}
     rows = []
     for key, r in sorted(readable.items(), key=lambda kv: (ORDER[kv[0][0]], kv[0][1])):
         base = items.get(":".join(key))

@@ -139,15 +139,14 @@ class Survey:
         for unit in UNITS:
             self.say(f"Faults: {unit.label} {unit.name}")
             if unit.target.transport == "uds":
-                await self.ask(unit, b"\x22\xf1\x87")
                 row = await self.ask(unit, b"\x19\x02\xaf")
                 if row["status"] == "positive":
                     for fault in decode.uds_faults(bytes.fromhex(row["reply"])):
                         code = bytes.fromhex(fault["id"])
                         await self.ask(unit, b"\x19\x04" + code + b"\xff", timeout=3)
-                        await self.ask(unit, b"\x19\x06" + code + b"\xff", timeout=3)
+                        if not self.in_atlas(unit, b"\x19\x06" + code + b"\xff"):
+                            await self.ask(unit, b"\x19\x06" + code + b"\xff", timeout=3)
             else:
-                await self.ask(unit, b"\x1a\x9b")
                 row = await self.ask(unit, b"\x18\x02\xff\x00", timeout=3)
                 if row["status"] == "positive":
                     for fault in decode.kwp_faults(bytes.fromhex(row["reply"])):
@@ -175,8 +174,9 @@ class Survey:
         self.say("Standard engine data, freeze frame and self-test results")
         for service in (0x03, 0x07, 0x0A):
             await self.ask(ENGINE, bytes([service]))
-        for number in await self._supported(0x01):
-            await self.ask(ENGINE, bytes([0x01, number]))
+        if not self.baseline:
+            for number in await self._supported(0x01):
+                await self.ask(ENGINE, bytes([0x01, number]))
         frame = await self.ask(ENGINE, b"\x02\x02\x00")
         if frame["status"] == "positive" and any(bytes.fromhex(frame["reply"])[3:]):
             for number in await self._supported(0x02):
@@ -188,14 +188,8 @@ class Survey:
                 await self.ask(ENGINE, bytes([0x09, number]))
         self.finish("standard")
 
-    async def known(self) -> None:
-        wanted = [(BY_KEY[key.split(":")[0]], bytes.fromhex(key.split(":")[1])) for key, item in self.baseline.items()
-                  if item["answered"] and key.split(":")[0] in BY_KEY and key.split(":")[1].startswith("22") and not key.split(":")[1].startswith("22f1")]   # identity, VIN
-        wanted += [(BY_KEY[key], b"\x22" + number.to_bytes(2, "big")) for key, number in decode.DIDS]
-        self.say(f"Values Atlas already reads: {len({(u.target.key, r) for u, r in wanted})}")
-        for unit, req in sorted({(u.target.key, r): (u, r) for u, r in wanted}.values(), key=lambda w: (ORDER[w[0].target.key], w[1])):
-            await self.ask(unit, req)
-        self.finish("known")
+    def in_atlas(self, unit, req: bytes) -> bool:
+        return f"{unit.target.key}:{req.hex()}" in self.baseline
 
     # -- step 2: discovery ---------------------------------------------------
     async def _batch_works(self, unit) -> bool:
@@ -219,18 +213,18 @@ class Survey:
 
     def _untried(self, unit) -> list[int]:
         key = unit.target.key
-        ruled_out = {n for n in (int(k.split(":")[1][2:], 16) for k, item in self.baseline.items()
-                                 if k.startswith(key + ":22") and not item["answered"])}
+        ruled_out = {int(k[-4:], 16) for k in self.baseline if k.startswith(key + ":22") and len(k) == len(key) + 7}   # Atlas has asked: skip
         for row in self.records.observations():
             if row.get("kind") == "ruled_out" and row["unit"] == key:
                 ruled_out.update(int(x, 16) for x in row["identifiers"])
         return [n for low, high in unit.ranges for n in range(low, high + 1)
                 if n not in ruled_out and (key, f"22{n:04x}") not in self.done]
 
-    async def discover(self) -> None:
+    async def discover(self, priority: bool) -> None:
+        """priority: units holding brake, clutch, gear and battery data. Otherwise the wider, optional search."""
         for unit in UNITS:
             what = "discover " + unit.target.key
-            if what in self.finished or not (unit.ranges or unit.groups):
+            if what in self.finished or not (unit.ranges or unit.groups) or unit.priority != priority:
                 continue
             await self.require_stationary()
             started, before = time.monotonic(), sum(r["status"] == "positive" for r in self.done.values())
@@ -315,9 +309,10 @@ class Survey:
 
     # -- step 4: same items with the engine idling ------------------------------
     def readable(self, keys=None) -> list[tuple]:
-        """Answered live items: identifiers, groups and standard values."""
+        """Items the car is known to answer, from this survey or from Atlas."""
         out = []
-        for (key, req), row in self.done.items():
+        known = {tuple(k.split(":")): {"status": "positive"} for k, item in self.baseline.items() if item["answered"]}
+        for (key, req), row in {**known, **self.done}.items():
             live = (req.startswith("22") and not req.startswith("22f1") and len(req) == 6) or req.startswith("21") or \
                    (req.startswith("01") and int(req[2:4], 16) % 0x20)
             if row["status"] == "positive" and live and key in BY_KEY and (keys is None or key in keys):

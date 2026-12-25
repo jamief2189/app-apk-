@@ -141,12 +141,14 @@ class SurveyTests(Case):
     async def everything(self, b):
         await b.adapter.open()
         await b.survey.start("off")
-        for step in (b.survey.faults, b.survey.standard, b.survey.known, b.survey.speed, b.survey.discover):
+        for step in (b.survey.faults, b.survey.standard, b.survey.speed):
             await step()
+        await b.survey.discover(priority=True)
+        await b.survey.discover(priority=False)
 
     def test_whole_survey_and_report(self):
         self.small()
-        baseline = {"items": {"7E0:22100c": {"name": "Fuel level", "answered": True}, "7E0:221235": {"name": "x", "answered": False}}}
+        baseline = {"items": {"7E0:22100c": {"name": "Fuel level", "answered": True}, "7E0:0149": {"name": "Pedal", "answered": True}, "7E0:221235": {"name": "x", "answered": False}}}
         b = self.bench(baseline=baseline)
         async def go():
             await self.everything(b)
@@ -208,22 +210,32 @@ class SurveyTests(Case):
             await second.adapter.open()
             await second.survey.start("off")
             await second.survey.faults()
-            await second.survey.discover()
+            await second.survey.discover(priority=True)
+            await second.survey.discover(priority=False)
         asyncio.run(go())
         self.assertLess(len(second.clients[0].sent), 15)
         for name in ("raw.jsonl", "observations.jsonl"):
             seqs = [r["seq"] for r in read_lines(self.folder / name)]
             self.assertEqual(seqs, list(range(1, len(seqs) + 1)))
 
-    def test_vin_in_the_atlas_list_is_skipped(self):
-        b = self.bench(baseline={"items": {"7E0:22f190": {"name": "VIN", "answered": True}, "7E0:22100c": {"name": "Fuel", "answered": True}}})
-        async def go():
-            await b.adapter.open()
-            await b.survey.start("off")
-            await b.survey.known()
-        asyncio.run(go())
-        self.assertIn(("7E0", "22100c"), b.survey.done)
+    def test_nothing_atlas_has_is_asked_again(self):
+        self.small()
+        names = ("7E0:22f190", "7E0:22100c", "7E0:0105", "7E0:221234", "7E0:190600504eff", "714:2222f0")
+        b = self.bench(baseline={"items": {n: {"name": "x", "answered": True} for n in names}})
+        asyncio.run(self.everything(b))
+        survey = {(o["unit"], o["request"]) for o in b.records.observations() if o["kind"] == "request" and o["purpose"] in ("survey", "batch")}
+        for name in names:
+            self.assertNotIn(tuple(name.split(":")), survey)
+        self.assertFalse([r for _, r in survey if len(r) == 14 and "1234" in (r[2:6], r[6:10], r[10:14])])
         self.assertNotIn(b"\xf1\x90", b"".join(b.clients[0].sent))
+        self.assertIn((ENGINE.target.key, "22100c"), {(u.target.key, r.hex()) for u, r in b.survey.readable()})   # still usable in steps 3 and 4
+
+    def test_plan_counts(self):
+        from tiguan_survey import plan
+        rows = {r["unit"].target.key: r for r in plan.rows({"items": {"714:222203": {"name": "Odometer", "answered": True}, "714:222204": {"name": None, "answered": False}}})}
+        size = sum(high - low + 1 for low, high in BY_KEY["714"].ranges)
+        self.assertEqual((len(rows["714"]["has"]), rows["714"]["refused"], rows["714"]["new"]), (1, 1, f"{size - 2} identifiers"))
+        self.assertEqual((rows["TP03"]["has"], rows["TP03"]["step"]), ({}, "2"))
 
     def test_firmware_is_optional(self):
         b = self.bench()

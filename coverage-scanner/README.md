@@ -25,14 +25,20 @@ Double-click `3-Car-Test.cmd`, type `PARKED`, then work through the menu:
 
 | Step | Engine | What happens | Allow |
 |---|---|---|---|
-| 1 | Off, ignition on | Faults, freeze frames, standard data, known values, speed comparison | A few minutes |
-| 2 | Off, ignition on | Tries unknown read-only items in the units Atlas has not explored | Up to about 20 minutes |
-| 3 | Off, ignition on | You press the brake, clutch and so on when asked, and it sees which readings follow | About 10 minutes |
-| 4 | Idling, outdoors | Re-reads everything found, to see what changes | A few minutes |
+| 0 | No car needed | Lists what Atlas already reads beside what each step would add | Seconds |
+| 1 | Off, ignition on | Current fault lists, then only the freeze-frame and fault details Atlas lacks, and a speed comparison | A few minutes |
+| 2 | Off, ignition on | Live data from units Atlas has never read: ABS, steering, parking brake, central electrics, battery, gateway | 7.5 minutes at most |
+| 3 | Off, ignition on | You press the brake, clutch and so on when asked, and it sees which readings follow | 10 to 15 minutes |
+| 4 | Idling, outdoors | Re-reads known and new items with the engine running | A few minutes |
 | 5 | Any | Writes the report and a zip | Seconds |
+| 6 | Off, ignition on | Optional wide search for unknown identifiers | 12.5 minutes at most |
 
-If time is short, do steps 1 and 5. Every step can be stopped with Ctrl+C and chosen again later;
-finished readings are not repeated. If step 2 says a time limit was reached, choosing it again carries on.
+Requests Atlas has already made are skipped in steps 1, 2 and 6, except the current fault lists.
+Steps 3 and 4 do read known items again, because they test something new: which ones follow a pedal,
+and what they show with the engine running.
+
+Every step can be stopped with Ctrl+C and chosen again later; finished readings are not repeated.
+If a time limit is reached, choosing the step again carries on.
 
 It stops by itself if the battery falls below 11.8 V, the car moves, or it is a different car.
 If that happens on battery voltage, run the engine or charge the battery before continuing.
