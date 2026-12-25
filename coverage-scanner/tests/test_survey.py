@@ -88,6 +88,57 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(asyncio.run(other.request(target, bytes.fromhex("22100c"))).ok)
 
 
+class ModeTests(Case):
+    """The scanner mode check: the only code that may open raw CAN."""
+
+    def check(self, car=None, **kwargs):
+        from tiguan_survey import mode_test
+        from tiguan_survey.simulator import RawSimulatedClient
+        mode_test.LISTEN = 0.1
+        self.client = RawSimulatedClient(car or SimulatedCar(), **kwargs)
+        async def connect():
+            return self.client
+        records = Records(self.folder)
+        self.addCleanup(records.close)
+        return asyncio.run(mode_test.run(mode_test.ModeTestAdapter(connect, records, setup_timeout=0.15), records, say=lambda _t: None))
+
+    def test_normal_mode_is_proven_not_silent(self):
+        name, text = self.check(broadcasts=(0x1A0, 0x280))
+        self.assertEqual((name, self.client.sent.count(b"\x20\x01")), ("NOT SILENT", 3))
+        self.assertIn("6, from IDs 1A0, 280", text)
+        self.assertIn("ABS and gateway: none", text)
+        self.assertEqual(self.client.sent[-1], b"\x20\x00")
+
+    def test_silence_is_never_called_safe_and_is_not_repeated(self):
+        name, text = self.check(silent_raw=True)
+        self.assertEqual((name, self.client.sent.count(b"\x20\x01")), ("NOT PROVEN", 1))
+        self.assertIn("NOT proof", text)
+
+    def test_refused_raw_mode(self):
+        self.assertEqual(self.check(refuse_raw=True)[0], "NO RAW MODE")
+        self.assertFalse([p for p in self.client.sent if p[:1] == b"\x21" and len(p) == 16])
+
+    def test_running_engine_moving_car_or_low_battery_never_opens_raw(self):
+        from tiguan_survey.mode_test import CannotTest
+        for field, value in (("rpm", 800), ("speed", 5), ("volts", (11, 90))):
+            car = SimulatedCar()
+            setattr(car, field, value)
+            with self.subTest(field), self.assertRaises(CannotTest):
+                self.check(car)
+            self.assertNotIn(b"\x20\x01", self.client.sent)
+
+    def test_only_the_two_extra_commands_are_allowed(self):
+        from tiguan_survey import mode_test
+        adapter = mode_test.ModeTestAdapter(None, None)
+        with self.assertRaises(policy.Refused):
+            adapter._check(mode_test.SEND_RAW, None)              # raw mode is not open
+        adapter.raw_open = True
+        adapter._check(mode_test.SEND_RAW, None)
+        for payload in ("220003", "220103000000", "2007", "2004", "210d00e0070000080314ffffff000000", "210d00df070000080201050000000000"):
+            with self.subTest(payload), self.assertRaises(policy.Refused):
+                adapter._check(bytes.fromhex(payload), None)
+
+
 class WireTests(unittest.TestCase):
     def test_every_request_size_fits_one_write_and_round_trips(self):
         for seed in range(300):

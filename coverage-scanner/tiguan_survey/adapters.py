@@ -147,8 +147,11 @@ class ObdElevenAdapter(Adapter):
             if payload:                       # None = damaged frame: kept as raw evidence, never used
                 self.queue.put_nowait(payload)
 
-    async def _write(self, payload: bytes, transport: str | None) -> None:
+    def _check(self, payload: bytes, transport: str | None) -> None:
         policy.check_obdeleven(payload, transport)
+
+    async def _write(self, payload: bytes, transport: str | None) -> None:
+        self._check(payload, transport)
         if self.client is None or not self.client.is_connected:
             raise Disconnected("Bluetooth disconnected")
         while not self.queue.empty():
