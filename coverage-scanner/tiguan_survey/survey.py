@@ -101,10 +101,11 @@ class Survey:
         if value:
             self.records.decoded(observation=row["seq"], unit=row["unit"], request=row["request"], purpose=row["purpose"], **value)
         if req[0] == 0x21:
-            for f in decode.group(msg[2:]) or []:
+            for f in decode.group(msg[2:], row["unit"], req[1]) or []:
                 if f["value"] is not None:
                     self.records.decoded(observation=row["seq"], unit=row["unit"], request=row["request"], purpose=row["purpose"],
-                                         name=f"group {req[1]} field {f['field']}", value=f["value"], measure=f["unit"], source=decode.GENERIC)
+                                         name=f.get("name") or f"group {req[1]} field {f['field']}", value=f["value"], measure=f["unit"],
+                                         source=f.get("sure") or decode.GENERIC)
 
     def finish(self, what: str) -> None:
         self.finished.add(what)

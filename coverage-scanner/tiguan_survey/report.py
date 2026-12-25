@@ -33,6 +33,10 @@ def write(folder: Path, baseline: dict | None, passive_reason: str) -> Path:
     names = {}
     for d in (d for d in decoded if d["purpose"] == "survey"):
         names.setdefault((d["unit"], d["request"]), []).append(f"{d['name']}={d['value']} {d.get('measure') or ''}".strip())
+    for key, r in latest.items():                              # groups are decoded afresh, so older results gain newer names
+        if key[1].startswith("21") and r["status"] == "positive":
+            fields = decode.group(bytes.fromhex(r["reply"])[2:], key[0], int(key[1][2:4], 16)) or []
+            names[key] = [f"{f.get('name') or 'field ' + str(f['field'])}={f['value']} {f['unit'] or ''}".strip() for f in fields if f["value"] not in (None, "-")]
     follows = {}
     actions = [o for o in obs if o["kind"] == "action"]
     for a in actions:
@@ -99,6 +103,11 @@ def write(folder: Path, baseline: dict | None, passive_reason: str) -> Path:
                 if k == key and fault["id"] in req and req[:2] in ("19", "12", "17"):
                     kind = {"1904": "snapshot", "1906": "extended", "1200": "freeze frame", "17": "status"}.get(req[:4], "status")
                     extra = decode.engine_extended(bytes.fromhex(r["reply"])) if key == "7E0" and req.startswith("1906") and r["status"] == "positive" else None
+                    frame = decode.kwp_freeze(bytes.fromhex(r["reply"])) if req[:4] == "1200" and r["status"] == "positive" else None
+                    if frame:
+                        values = ", ".join(f"{v['value']} {v['unit']}" for v in frame["values"] or [])
+                        out.append(f"          {frame['kind'] or 'type not known'}; seen {frame['times']} times; at {frame['km']} km, {frame['clock']}"
+                                   f", date {frame['date'] or 'not set by the car'}; then: {values}")
                     out.append(f"          {kind}: " + (r["reply"] if r["status"] == "positive" else f"{r['status']} {r['nrc'] or ''}")
                                + (f"  (seen {extra['times']} times, at {extra['km']} km)" if extra else ""))
     for service, title in (("03", "stored"), ("07", "pending"), ("0a", "permanent")):
@@ -117,9 +126,15 @@ def write(folder: Path, baseline: dict | None, passive_reason: str) -> Path:
         mine = [r for r in rows if r["unit"] == unit.target.key]
         if mine:
             out.append(f"  {unit.label} {unit.name}: {len(mine)}" + (f" ({sum(r['atlas'] == 'NEW' for r in mine)} new)" if items else ""))
+    named = [(unit, number, f) for unit in UNITS if unit.groups for number in range(1, 256)
+             if (r := latest.get((unit.target.key, f"21{number:02x}"))) and r["status"] == "positive"
+             for f in decode.group(bytes.fromhex(r["reply"])[2:], unit.target.key, number) or [] if f.get("name")]
+    if named:
+        out += ["", "NAMED MEASURING-GROUP VALUES (from the first reading)"]
+        out += [f"  {u.name} group {n} field {f['field']}: {f['name']} = {f['value']} {f['unit'] if f['unit'] != 'state' else ''} [{f['sure']}]" for u, n, f in named]
     out += ["", "BY TOPIC (named items only; new unnamed items are in coverage.csv)"]
     for topic, words in TOPICS.items():
-        named = [r for r in rows if any(w in (r["name"] + " " + r["decoded"]).lower() for w in words)]
+        named = [r for r in rows if any(w in (r["name"] or r["decoded"]).lower() for w in words)]
         out.append(f"  {topic}: {len(named)} readable" + "".join(f"\n      {r['unit_name']} {r['request']}: {r['name'] or ''} {r['decoded']}".rstrip() for r in named[:12]))
     if actions:
         out += ["", "GUIDED CHECKS (candidates, to be confirmed)"]

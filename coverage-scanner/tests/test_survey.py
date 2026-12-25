@@ -238,6 +238,21 @@ class SurveyTests(Case):
         self.assertIsNone(follows(0x18, 0x13, 0x1D, 0x27))           # noise
         self.assertIsNone(follows(5, 5, 5, 5))
 
+    def test_groups_from_the_first_car_test(self):
+        value = lambda unit, n, raw: [(f.get("name"), f["value"]) for f in decode.group(bytes.fromhex(raw), unit, n)]
+        self.assertEqual(value("TP03", 5, "530dac2503e52500a7250062")[0], ("Brake pressure", 35.0))
+        self.assertEqual(value("TP03", 5, "530dac2503e52500a7250062")[3], ("Brake light switch", "brake lights on"))
+        self.assertEqual(value("TP03", 5, "53ffe72503e52500a7250063")[0][1], -0.25)
+        self.assertEqual(value("TP33", 18, "1540c0280f4e1a28301a2831"), [("Battery voltage", 12.288), ("Battery current (minus = draining)", -9.7),
+                                                                         ("Battery temperature 1", 8), ("Battery temperature 2", 9)])
+        self.assertEqual(value("TP19", 8, "3600e02500872500ad250080")[:2], [("Clutch pedal position, raw", 224), ("Reverse gear", "on")])
+        self.assertEqual(value("TP20", 50, "25008825008825008725021b")[2], ("Brake pedal state", "on"))
+        self.assertEqual(value("TP19", 0x5D, "250000" * 5 + "5f0430303039")[-1], (None, "0009"))
+        frame = decode.kwp_freeze(bytes.fromhex("52006c016a0401770105740000fb9ce43625003267059425008825008725008825008825008804061d"))
+        self.assertEqual((frame["kind"], frame["times"], frame["km"], frame["clock"], frame["date"]), ("open circuit or short to plus", 1, 66932, "14:16:54", None))
+        self.assertEqual([v["value"] for v in frame["values"]], ["ignition off", 12.4, "off", "on", "off", "off", "off"])
+        self.assertIsNone(decode.kwp_freeze(b"\x52\x00"))
+
     def test_plan_counts(self):
         from tiguan_survey import plan
         rows = {r["unit"].target.key: r for r in plan.rows({"items": {"714:222203": {"name": "Odometer", "answered": True}, "714:222204": {"name": None, "answered": False}}})}

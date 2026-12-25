@@ -97,23 +97,96 @@ GROUP_TYPES = {
 }
 
 
-def group(data: bytes) -> list[dict] | None:
-    """61 <group> then {type, a, b} fields. Other layouts are left raw."""
-    if not data or len(data) % 3:
-        return None
-    out = []
-    for i in range(0, len(data), 3):
+_S = lambda a, b: int.from_bytes(bytes((a, b)), "big", signed=True)
+# Facts taken from open-source KWP1281/KWP2000 documentation (KLineKWP1281Lib and AndrOBD describe the same scheme).
+# 83 and 81 were also checked on this car: two units gave the same pressure, and the same steering angle.
+GROUP_TYPES.update({
+    23: ("%", lambda a, b: a * b / 256), 33: ("%", lambda a, b: 100 * b / a if a else 0.0),
+    40: ("A", lambda a, b: (a * 255 + b - 4000) / 10), 41: ("Ah", lambda a, b: a * 255 + b),
+    81: ("°", lambda a, b: _S(a, b) * 0.04375), 82: ("m/s²", lambda a, b: _S(a, b) * 0.00981),
+    83: ("bar", lambda a, b: _S(a, b) / 100), 84: ("m/s²", lambda a, b: _S(a, b) * 0.0973),
+    85: ("°/s", lambda a, b: _S(a, b) * 0.002865), 93: ("Nm", lambda a, b: (b - 128) * a / 1000),
+    94: ("Nm", lambda a, b: a * (b - 128) / 10), 103: ("V", lambda a, b: a + b / 20),
+    116: ("rpm", _S), 167: ("mOhm", lambda a, b: a * b / 1000),
+})
+# Type 37 is a number into VW's shared list of status texts. Only the ones this tool uses; others keep their number.
+STATES = {0x00: "-", 0x32: "ignition off", 0x31: "ignition on", 0x62: "brake lights on", 0x63: "brake lights off", 0x87: "on",
+          0x88: "off", 0xA7: "not operated", 0xAD: "door closed", 0xB3: "unlocked", 0xC0: "no", 0xBF: "yes", 0xC2: "ok", 0xF8: "not installed"}
+
+PROVEN = "PROVEN on this car"
+AGREES = "agrees with another unit on this car"
+DOCUMENTED = "same group documented for other VW/Audi models"
+FORMAT = "unit is certain, name is not"
+# (unit, group, field): (name, how sure)
+FIELDS = {
+    ("TP03", 1, 1): ("Wheel speed 1", FORMAT), ("TP03", 1, 2): ("Wheel speed 2", FORMAT),
+    ("TP03", 1, 3): ("Wheel speed 3", FORMAT), ("TP03", 1, 4): ("Wheel speed 4", FORMAT),
+    ("TP03", 4, 1): ("Steering angle", AGREES), ("TP03", 4, 2): ("Lateral acceleration", DOCUMENTED),
+    ("TP03", 4, 3): ("Turn rate", DOCUMENTED), ("TP03", 4, 4): ("Lengthways acceleration", DOCUMENTED),
+    ("TP03", 5, 1): ("Brake pressure", PROVEN), ("TP03", 5, 4): ("Brake light switch", PROVEN),
+    ("TP09", 1, 1): ("Power steering temperature", FORMAT), ("TP09", 2, 1): ("Power steering supply voltage", AGREES),
+    ("TP09", 7, 1): ("Steering angle", AGREES),
+    ("TP19", 6, 3): ("Parking brake supply voltage", AGREES), ("TP19", 7, 3): ("Brake light switch", PROVEN),
+    ("TP19", 8, 1): ("Clutch pedal position, raw", PROVEN), ("TP19", 8, 2): ("Reverse gear", PROVEN),
+    ("TP20", 38, 1): ("Central electrics voltage 1", AGREES), ("TP20", 38, 2): ("Central electrics voltage 2", AGREES),
+    ("TP20", 38, 3): ("Central electrics voltage 3", AGREES),
+    ("TP20", 45, 1): ("Brake light output 1", PROVEN), ("TP20", 45, 2): ("Brake light output 2", PROVEN),
+    ("TP20", 45, 3): ("Brake light output 3", PROVEN), ("TP20", 46, 1): ("Reversing light output 1", PROVEN),
+    ("TP20", 46, 2): ("Reversing light output 2", PROVEN), ("TP20", 50, 3): ("Brake pedal state", PROVEN), ("TP20", 55, 1): ("Reverse gear", PROVEN),
+    ("TP33", 18, 1): ("Battery voltage", AGREES), ("TP33", 18, 2): ("Battery current (minus = draining)", DOCUMENTED),
+    ("TP33", 18, 3): ("Battery temperature 1", DOCUMENTED), ("TP33", 18, 4): ("Battery temperature 2", DOCUMENTED),
+    ("TP33", 19, 1): ("Battery charge", DOCUMENTED), ("TP33", 19, 2): ("Battery charge as displayed", DOCUMENTED),
+    ("TP33", 19, 3): ("Battery ageing value 1", DOCUMENTED), ("TP33", 19, 4): ("Battery ageing value 2", DOCUMENTED),
+    ("TP33", 20, 1): ("Battery internal resistance", DOCUMENTED), ("TP33", 20, 2): ("Battery internal resistance, standard", DOCUMENTED),
+    ("TP33", 20, 3): ("Battery capacity value", DOCUMENTED),
+}
+
+
+def group(data: bytes, unit: str = "", number: int = 0) -> list[dict] | None:
+    """61 <group> then {type, a, b} fields, or {5f, length, text}. Other layouts are left raw."""
+    out, i = [], 0
+    while i < len(data):
+        if data[i] == 0x5F and i + 1 < len(data) and i + 2 + data[i + 1] <= len(data):
+            end = i + 2 + data[i + 1]
+            out.append({"field": len(out) + 1, "type": 95, "a": data[i + 1], "b": 0, "unit": "text",
+                        "value": "".join(chr(c) if 32 <= c < 127 else "." for c in data[i + 2:end])})
+            i = end
+            continue
+        if i + 3 > len(data):
+            return None
         kind, a, b = data[i:i + 3]
-        unit, formula = GROUP_TYPES.get(kind, (None, None))
-        field = {"field": i // 3 + 1, "type": kind, "a": a, "b": b, "value": None, "unit": unit}
+        i += 3
+        measure, formula = GROUP_TYPES.get(kind, (None, None))
+        field = {"field": len(out) + 1, "type": kind, "a": a, "b": b, "value": None, "unit": measure}
         if formula:
             field["value"] = round(formula(a, b), 3)
         elif kind == 16:
             field.update(value=f"{b & a:08b}", unit="bits")
         elif kind == 17 and all(32 <= x < 127 for x in (a, b)):
             field.update(value=chr(a) + chr(b), unit="text")
+        elif kind == 37:
+            field.update(value=STATES.get(a * 256 + b, f"state {a * 256 + b}"), unit="state")
         out.append(field)
-    return out
+    for field in out:
+        if (unit, number, field["field"]) in FIELDS:
+            field["name"], field["sure"] = FIELDS[unit, number, field["field"]]
+    return out or None
+
+
+FAULT_KINDS = {1: "short to plus", 7: "short to ground", 10: "open circuit or short to plus", 11: "open circuit"}
+
+
+def kwp_freeze(message: bytes) -> dict | None:
+    """52 00 6c 01 | status priority frequency reset | km (3) | time flags (2) | packed date and time (4) | group fields | number of the fault."""
+    if len(message) < 20 or message[0] != 0x52 or message[2:4] != b"\x6c\x01":
+        return None
+    stamp = _u(message[13:17])
+    year, month, day = stamp >> 26, stamp >> 22 & 15, stamp >> 17 & 31
+    clock = f"{stamp >> 12 & 31:02d}:{stamp >> 6 & 63:02d}:{stamp & 63:02d}"
+    return {"status": f"{message[4]:02x}", "kind": FAULT_KINDS.get(message[4] & 15), "priority": message[5], "times": message[6],
+            "reset_counter": message[7], "km": _u(message[8:11]), "clock": clock,
+            "date": f"20{year:02d}-{month:02d}-{day:02d}" if 1 <= month <= 12 and 1 <= day else None,   # this car's date is not set properly
+            "values": group(message[17:-3])}
 
 
 def sae_code(two: bytes) -> str:
