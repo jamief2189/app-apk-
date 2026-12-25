@@ -1,0 +1,277 @@
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from tiguan_survey import decode, framing, guided, policy, report
+from tiguan_survey.adapters import Adapter, Capabilities, ObdElevenAdapter, Reply, Target, answers
+from tiguan_survey.car import BY_KEY, ENGINE, UNITS
+from tiguan_survey.records import Records, read_lines
+from tiguan_survey.simulator import SimulatedCar, SimulatedClient
+from tiguan_survey.survey import Stop, Survey, split_reply
+
+
+async def no_sleep(_seconds):
+    await asyncio.sleep(0)
+
+
+class Bench:
+    def __init__(self, folder, car=None, plans=({},), baseline=None):
+        self.car, self.clients, self.plans = car or SimulatedCar(), [], list(plans)
+        self.records = Records(Path(folder))
+        self.adapter = ObdElevenAdapter(self.connect, self.records, setup_timeout=0.15)
+        self.messages = []
+        self.survey = Survey(self.adapter, self.records, baseline, say=self.messages.append, sleep=no_sleep)
+        ask = self.survey.ask
+        self.survey.ask = lambda unit, req, **k: ask(unit, req, **{**k, "timeout": 0.15})
+
+    async def connect(self):
+        plan = self.plans.pop(0) if len(self.plans) > 1 else self.plans[0]
+        self.clients.append(SimulatedClient(self.car, **plan))
+        return self.clients[-1]
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name) / "survey-1"
+
+    def bench(self, **kwargs):
+        b = Bench(self.folder, **kwargs)
+        self.addCleanup(b.records.close)
+        return b
+
+
+class PolicyTests(unittest.TestCase):
+    def test_every_uds_service_is_refused_unless_listed(self):
+        for sid in set(range(256)) - {0x01, 0x02, 0x03, 0x06, 0x07, 0x09, 0x0A, 0x19, 0x22}:
+            for tail in (b"", b"\x01", b"\x01\x02", b"\xff\xff\xff", bytes(4), bytes(5), bytes(6)):
+                with self.assertRaises(policy.Refused):
+                    policy.check_request(bytes([sid]) + tail, "uds")
+
+    def test_every_kwp_service_is_refused_unless_listed(self):
+        for sid in set(range(256)) - {0x10, 0x12, 0x17, 0x18, 0x1A, 0x21, 0x22}:
+            for tail in (b"", b"\x01", b"\x01\x02", b"\xff\x00", bytes(4)):
+                with self.assertRaises(policy.Refused):
+                    policy.check_request(bytes([sid]) + tail, "kwp")
+
+    def test_changes_sessions_and_vin_are_refused(self):
+        for req, transport in (("14ffffff", "uds"), ("04", "uds"), ("14ff00", "kwp"), ("1003", "uds"), ("1085", "kwp"), ("2e0600", "uds"),
+                               ("2701", "uds"), ("3101", "kwp"), ("22f190", "uds"), ("22f187f190", "uds"), ("0902", "uds"), ("2100", "kwp"), ("1a90", "kwp")):
+            with self.subTest(req), self.assertRaises(policy.Refused):
+                policy.check_request(bytes.fromhex(req), transport)
+
+    def test_raw_can_and_adapter_writes_are_refused(self):
+        for payload in ("2001", "2007", "2004", "2005", "2006", "06", "14", "16", "17", "18", "19", "1a", "1b", "7e"):
+            for transport in ("uds", "kwp", None):
+                with self.subTest(payload), self.assertRaises(policy.Refused):
+                    policy.check_obdeleven(bytes.fromhex(payload), transport)
+        with self.assertRaises(policy.Refused):
+            policy.check_obdeleven(bytes.fromhex("21040014ffffff"), "uds")
+
+    def test_any_driver_gets_the_policy(self):
+        class Other(Adapter):
+            capabilities = Capabilities("other", ("uds",), 7)
+            sent = 0
+            async def open(self): ...
+            async def close(self): ...
+            async def voltage(self): return None
+            async def _exchange(self, target, req, timeout):
+                self.sent += 1
+                return Reply("positive", b"\x62\x10\x0c\x00")
+        other, target = Other(), Target("uds", 0x7E0, 0x7E8)
+        with self.assertRaises(policy.Refused):
+            asyncio.run(other.request(target, bytes.fromhex("14ffffff")))
+        self.assertEqual(other.sent, 0)
+        self.assertTrue(asyncio.run(other.request(target, bytes.fromhex("22100c"))).ok)
+
+
+class WireTests(unittest.TestCase):
+    def test_every_request_size_fits_one_write_and_round_trips(self):
+        for seed in range(300):
+            payload = bytes([0x21, 7, 0, 0x22]) + bytes((seed * k * 7 + (4, 5, 15)[k % 3]) & 0xFF if seed else (4, 5, 15)[k % 3] for k in range(6))
+            wire = framing.encode(payload)
+            self.assertLessEqual(len(wire), 20)
+            self.assertEqual(framing.decode_body(framing.FrameReader().feed(wire)[0]), payload)
+
+    def test_real_capture_bytes(self):
+        frame = framing.FrameReader().feed(bytes.fromhex("0f8d85e9ac04"))   # generation request from a saved capture
+        self.assertEqual(framing.decode_body(frame[0]), b"\x08")
+
+    def test_late_replies_are_not_accepted(self):
+        self.assertFalse(answers(bytes.fromhex("22100c"), bytes.fromhex("62100d00")))
+        self.assertFalse(answers(bytes.fromhex("2105"), bytes.fromhex("6104000000")))
+        self.assertTrue(answers(bytes.fromhex("22100c1234"), bytes.fromhex("6212340102")))
+
+
+class DecodeTests(unittest.TestCase):
+    def test_scalings_match_atlas_pairs(self):
+        for key, number, raw, value in (("7E0", 0x100C, "0514", 13), ("7E0", 0x105E, "025f", 12.14), ("7E0", 0x11BC, "316a", 50.6),
+                                        ("7E0", 0x162D, "0aff", 8.4), ("7E0", 0x1A6C, "07c7", 3.982), ("714", 0x202F, "42", 8)):
+            self.assertAlmostEqual(decode.did(key, number, bytes.fromhex(raw))["value"], value, 2)
+
+    def test_wrong_length_stays_raw(self):
+        self.assertIsNone(decode.did("7E0", 0x100C, b"\x01"))
+        self.assertIsNone(decode.group(b"\x01\x02"))
+
+    def test_codes_and_extended_data(self):
+        self.assertEqual(decode.sae_code(b"\x01\x30"), "P0130")
+        self.assertEqual(decode.sae_code(b"\xc1\x00"), "U0100")
+        self.assertEqual(decode.engine_extended(bytes.fromhex("590600504e2001020602ff02996c0001eb93")), {"times": 6, "km": 170348})
+
+    def test_split_reply(self):
+        self.assertEqual(split_reply(bytes.fromhex("410c0c800d00"), {b"\x0c": 2, b"\x0d": 1}), {b"\x0c": b"\x0c\x80", b"\x0d": b"\x00"})
+        self.assertIsNone(split_reply(bytes.fromhex("410c0c80"), {b"\x0c": 2, b"\x0d": 1}))
+
+
+class SurveyTests(Case):
+    def small(self):
+        """Shrink discovery so the tests are quick; the code path is the real one."""
+        import tiguan_survey.survey as s
+        units = [u.__class__(u.label, u.name, u.target, {"7E0": ((0x1230, 0x1240),), "714": ((0x22E8, 0x22F8),)}.get(u.target.key, ()), u.groups, u.seconds)
+                 for u in UNITS if u.target.key in ("7E0", "714", "TP03", "TP20", "TP09")]
+        old = s.UNITS
+        s.UNITS = units
+        self.addCleanup(setattr, s, "UNITS", old)
+        s.BY_KEY.update({u.target.key: u for u in units})
+        self.addCleanup(s.BY_KEY.update, {u.target.key: u for u in old})
+
+    async def everything(self, b):
+        await b.adapter.open()
+        await b.survey.start("off")
+        for step in (b.survey.faults, b.survey.standard, b.survey.known, b.survey.speed, b.survey.discover):
+            await step()
+
+    def test_whole_survey_and_report(self):
+        self.small()
+        baseline = {"items": {"7E0:22100c": {"name": "Fuel level", "answered": True}, "7E0:221235": {"name": "x", "answered": False}}}
+        b = self.bench(baseline=baseline)
+        async def go():
+            await self.everything(b)
+            presses = {"accelerator": "accelerator", "brake": "brake", "clutch": "clutch"}
+            state = {}
+            async def prompt(text):
+                if "you will" in text:
+                    state["now"] = presses.get(text.split(" - ")[0].strip().lower())
+                b.car.pressed = {state["now"]} if "ACTION" in text and "you will" not in text and state["now"] else set()
+                return ""
+            await guided.run(b.survey, prompt)
+            b.car.rpm = 850
+            await b.survey.idle()
+            await b.adapter.close()
+        asyncio.run(go())
+        done = b.survey.done
+        self.assertIn(("7E0", "221234"), {k for k, v in done.items() if v["status"] == "positive"})
+        self.assertIn(("714", "2222f0"), {k for k, v in done.items() if v["status"] == "positive"})
+        self.assertIn(("TP03", "2103"), done)
+        self.assertEqual(done["TP20", "1200 04061d".replace(" ", "")]["status"], "negative")
+        sent = b"".join(b.clients[0].sent)
+        self.assertNotIn(b"\x12\x35", sent)                       # Atlas already knows this one is refused
+        target = report.write(self.folder, baseline, "test")
+        text = (self.folder / "summary.txt").read_text(encoding="utf-8")
+        for expected in ("fault 00504E", "seen 6 times, at 170348 km", "fault 01565", "Standard freeze frame: Coolant temperature 83",
+                         "ABS brakes 2103 byte [7]", "Central electrics 2109 byte [7]", "Engine 0149", "Several values per request (standard): works"):
+            self.assertIn(expected, text)
+        rows = (self.folder / "coverage.csv").read_text(encoding="utf-8-sig")
+        self.assertRegex(rows, r"221234.*NEW")
+        self.assertRegex(rows, r"22100c.*already read")
+        self.assertTrue(target.exists())
+        for a in read_lines(self.folder / "observations.jsonl"):
+            if a["kind"] == "action" and a["action"] in ("first gear", "headlights"):
+                self.assertEqual(a["candidates"], [])             # nothing moved, so nothing is claimed
+
+    def test_units_without_multi_reads_are_tried_one_at_a_time(self):
+        self.small()
+        b = self.bench()
+        b.car.batch = False
+        asyncio.run(self.everything(b))
+        self.assertEqual(b.survey.done["7E0", "221234"]["status"], "positive")
+        self.assertFalse(any(o["kind"] == "ruled_out" for o in b.records.observations()))
+
+    def test_bluetooth_drops_and_damaged_frames(self):
+        self.small()
+        b = self.bench(plans=({"drop_after": 40}, {"drop_after": 60}, {"damage_every": 17}))
+        asyncio.run(self.everything(b))
+        self.assertEqual(len(b.clients), 3)
+        self.assertEqual(b.survey.done["7E0", "221234"]["status"], "positive")
+
+    def test_resume_does_not_repeat(self):
+        self.small()
+        first = self.bench()
+        asyncio.run(self.everything(first))
+        first.records.close()
+        second = Bench(self.folder)
+        self.addCleanup(second.records.close)
+        async def go():
+            await second.adapter.open()
+            await second.survey.start("off")
+            await second.survey.faults()
+            await second.survey.discover()
+        asyncio.run(go())
+        self.assertLess(len(second.clients[0].sent), 15)
+        for name in ("raw.jsonl", "observations.jsonl"):
+            seqs = [r["seq"] for r in read_lines(self.folder / name)]
+            self.assertEqual(seqs, list(range(1, len(seqs) + 1)))
+
+    def test_vin_in_the_atlas_list_is_skipped(self):
+        b = self.bench(baseline={"items": {"7E0:22f190": {"name": "VIN", "answered": True}, "7E0:22100c": {"name": "Fuel", "answered": True}}})
+        async def go():
+            await b.adapter.open()
+            await b.survey.start("off")
+            await b.survey.known()
+        asyncio.run(go())
+        self.assertIn(("7E0", "22100c"), b.survey.done)
+        self.assertNotIn(b"\xf1\x90", b"".join(b.clients[0].sent))
+
+    def test_firmware_is_optional(self):
+        b = self.bench()
+        b.car.firmware = None
+        async def go():
+            await b.adapter.open()
+            await b.survey.start("off")
+        asyncio.run(go())
+        self.assertIn("not needed", b.messages[0])
+
+    def test_safety_stops(self):
+        for change, text in ((lambda c: setattr(c, "speed", 5), "moving"), (lambda c: setattr(c, "volts", (11, 50)), "battery"),
+                             (lambda c: c.dids[0x7E0].update({0xF187: b"03L906018QP "}), "not the 2016")):
+            car = SimulatedCar()
+            change(car)
+            b = self.bench(car=car)
+            async def go():
+                await b.adapter.open()
+                await b.survey.start("off")
+            with self.subTest(text), self.assertRaisesRegex(Stop, text):
+                asyncio.run(go())
+
+    def test_silent_unit_is_reported_not_called_fault_free(self):
+        b = self.bench(plans=({"silent": (0x746, 0x03)},))
+        async def go():
+            await b.adapter.open()
+            await b.survey.start("off")
+            await b.survey.faults()
+        asyncio.run(go())
+        report.write(self.folder, None, "test")
+        text = (self.folder / "summary.txt").read_text(encoding="utf-8")
+        self.assertRegex(text, r"Climate control: NOT READ")
+        self.assertRegex(text, r"ABS brakes: NOT READ")
+
+    def test_decoded_values_are_separate_and_traceable(self):
+        b = self.bench()
+        async def go():
+            await b.adapter.open()
+            await b.survey.start("off")
+            await b.survey.ask(ENGINE, bytes.fromhex("22100c"))
+        asyncio.run(go())
+        row = next(r for r in b.records.decoded_rows() if r["request"] == "22100c")
+        obs = {o["seq"]: o for o in b.records.observations()}[row["observation"]]
+        self.assertEqual((row["value"], obs["reply"]), (13.0, "62100c0514"))
+        self.assertNotIn("value", obs)
+        raw = [r for r in read_lines(self.folder / "raw.jsonl") if obs["raw"][0] <= r["seq"] <= obs["raw"][1]]
+        self.assertIn("21030022100c", [r.get("payload") for r in raw])
+
+
+if __name__ == "__main__":
+    unittest.main()

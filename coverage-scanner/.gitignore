@@ -1,0 +1,6 @@
+results/
+vendor/
+baseline/
+local-settings.json
+__pycache__/
+dist/
