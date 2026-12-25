@@ -1,28 +1,31 @@
 # Why passive CAN is switched off
 
-Rule for this experiment: no passive CAN on the car unless listen-only operation is established.
+Rule for this experiment: no passive CAN on the car unless listen-only operation is established for the
+adapter and firmware actually in use. **It is not established for the owner's adapter (firmware 1.0.5).**
 
-**Checked:** the public third-generation firmware image 1.2.2 in the emulator from
-`alexislacasse/obdeleven-ble-research` (commit 7f0299e), recording writes to the CAN controller's mode register.
+## What is known about 1.0.5
+No 1.0.5 image or documentation was found, so its CAN mode cannot be examined. The adapter answers the commands
+used here (`08 15 1C 20 21 22`) in the same way as 1.2.2, but matching replies say nothing about silent mode.
+No reply reports the mode, and a silent and a normal receiver look the same over Bluetooth.
 
-| Step | CAN controller | Silent (monitoring) bit |
-|---|---|---|
-| After connecting | Off the bus | On |
-| `20 01`, open raw CAN | On the bus, normal mode | **Cleared by the firmware** |
-| `22 00 03`, set bitrate | On the bus, normal mode | Off |
-| `20 07` + `22 00 04`, bitrate detection | Stays off the bus | Not applicable |
+## What is known about 1.2.2 (public image, emulator, `alexislacasse/obdeleven-ble-research` 7f0299e)
+- `20 01` (raw CAN) goes on the bus at once in **normal** mode, before any speed is set. The same session can also transmit.
+- The firmware does contain a silent option: a byte in its internal CAN settings. It was 0 in every session, and no
+  instruction was found that sets it. Forcing it to 1 inside the emulator gave a silent receiver that works, so the
+  limit is the command set, not the CAN controller.
+- 24,576 settings commands across all session types, and all 256 command numbers with ten arguments each, both with
+  no session and in raw CAN, never gave "on the bus and silent". Command `06` reboots the emulated adapter.
+- `22 00 <speed>` in a raw session stored a different speed number each run for the same command. A wrong speed in
+  normal mode can disturb a bus, so this command must not be tried on a car.
+- `20 07` (speed detection) stays off the bus, but reports only a speed, never messages. Unchecked on 1.0.5.
 
-In normal mode a CAN controller acknowledges other units' frames and can signal errors. Raw CAN also
-goes on the bus as soon as it is selected, before a bitrate is set. So it is not listen-only, and no
-documented command changes that. `policy.py` refuses `20 01`.
+`tools/check_silent_can.py` repeats the settings check on any image.
 
-**Limits:** this is an emulator result for one firmware version, not a measurement on the adapter.
-Ordinary diagnostics also need normal mode, so this is not a claim that raw CAN is harmful, only that
-it does not meet the rule. Bitrate detection looks passive in the emulator, but it only reports a speed,
-not data, so it is refused here too.
+## Does the socket carry broadcast messages?
+Not established. A hint: 206 captures from the real car briefly open raw CAN (about 16 ms each, 3.2 s in all) and none
+contains an unrequested message. It is weak evidence: in the emulator only 5 of 20 windows that short delivered a frame,
+and it assumes 1.0.5 passes messages on in raw mode as 1.2.2 does.
 
-**Consequence:** Atlas should poll with this adapter. `Capabilities.passive_can` lets another adapter
-that can prove listen-only operation be treated differently later.
-
-**Other versions:** the first car test read firmware 1.0.5 from the adapter, not 1.2.2. Version 1.0.5 has not been
-checked, so nothing is known about its raw mode and passive CAN stays off there too.
+## Consequence
+`policy.py` refuses `20 01` and `20 07`. Polling over ISO-TP and TP2.0 is unaffected. `Capabilities.passive_can` lets a
+different adapter that can prove listen-only operation offer it, so this is a limit of one adapter, not of the design.
