@@ -101,7 +101,7 @@ def main() -> None:
             if not (folder / "observations.jsonl").exists():
                 print("Nothing has been read yet.")
                 continue
-            target = report.write(folder, baseline, "Raw CAN on firmware 1.2.2 is not listen-only (emulator check).")
+            target = report.write(folder, baseline, "Raw CAN has not been shown to be listen-only on any firmware; 1.2.2 failed an emulator check.")
             print((folder / "summary.txt").read_text(encoding="utf-8"))
             print(f"Send this file: {target}")
             continue

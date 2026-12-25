@@ -108,7 +108,7 @@ class ObdElevenAdapter(Adapter):
         self.connect, self.records, self.setup_timeout = connect, records, setup_timeout
         self.capabilities = Capabilities(
             "OBDeleven", ("uds", "kwp"), 7, passive_can=False,
-            passive_reason="Firmware 1.2.2 turns silent mode off for raw CAN (emulator), so it is not listen-only.")
+            passive_reason="Not shown to be listen-only on any firmware. 1.2.2 turns silent mode off for raw CAN (emulator).")
         self.client = self.char = None
         self.current: Target | None = None
 

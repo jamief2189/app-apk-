@@ -230,6 +230,14 @@ class SurveyTests(Case):
         self.assertNotIn(b"\xf1\x90", b"".join(b.clients[0].sent))
         self.assertIn((ENGINE.target.key, "22100c"), {(u.target.key, r.hex()) for u, r in b.survey.readable()})   # still usable in steps 3 and 4
 
+    def test_guided_rule_on_real_patterns(self):
+        from tiguan_survey.guided import follows
+        self.assertEqual(follows(0x20, 0xD7, 0x23, 0xDC), "yes")     # clutch position, first car test
+        self.assertEqual(follows(0, 1, 0, 1), "yes")                 # switch
+        self.assertEqual(follows(0xC3, 0xC3, 0x23, 0xC3), "half")    # accelerator held at the first rest
+        self.assertIsNone(follows(0x18, 0x13, 0x1D, 0x27))           # noise
+        self.assertIsNone(follows(5, 5, 5, 5))
+
     def test_plan_counts(self):
         from tiguan_survey import plan
         rows = {r["unit"].target.key: r for r in plan.rows({"items": {"714:222203": {"name": "Odometer", "answered": True}, "714:222204": {"name": None, "answered": False}}})}

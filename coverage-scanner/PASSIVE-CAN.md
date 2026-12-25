@@ -23,3 +23,6 @@ not data, so it is refused here too.
 
 **Consequence:** Atlas should poll with this adapter. `Capabilities.passive_can` lets another adapter
 that can prove listen-only operation be treated differently later.
+
+**Other versions:** the first car test read firmware 1.0.5 from the adapter, not 1.2.2. Version 1.0.5 has not been
+checked, so nothing is known about its raw mode and passive CAN stays off there too.

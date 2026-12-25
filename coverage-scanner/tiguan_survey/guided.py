@@ -1,7 +1,9 @@
 """Find which readable bytes follow the brake, clutch, gear lever and so on. Engine off, handbrake on.
 
-Order is rest, action, rest, action. A byte is a candidate only if both rests agree, both actions
-agree, and the two differ. That is evidence of a link, not a final decode.
+Order is rest, action, rest, action. A byte is a candidate if the rests sit together, the actions sit
+together, and the gap between them is clearly wider than either spread (so a position sensor counts,
+not only a switch). If the first pair shows no change, a large change in the second pair is kept as
+"half": a pedal was probably pressed at the wrong moment. All of it is evidence, not a final decode.
 """
 from __future__ import annotations
 
@@ -16,18 +18,32 @@ ACTIONS = [
     ("first gear", "hold the clutch down and select 1st gear (rest = neutral, clutch still down)", (ENGINE, EPB, BCM, CLUSTER)),
     ("third gear", "hold the clutch down and select 3rd gear (rest = neutral, clutch still down)", (ENGINE, EPB, BCM, CLUSTER)),
     ("reverse gear", "hold the clutch down and select reverse (rest = neutral, clutch still down)", (ENGINE, EPB, BCM, CLUSTER, PARK)),
-    ("headlights", "switch the dipped headlights on (rest = off)", (BCM, CLUSTER)),
+    ("headlights", "put the gear lever in NEUTRAL first, then switch the dipped headlights on (rest = off)", (BCM, CLUSTER)),
     ("driver's door", "open the driver's door (rest = closed)", (BCM, CLUSTER, DOOR)),
 ]
 
 
-async def snapshot(survey: Survey, items, purpose: str) -> dict:
+async def snapshot(survey: Survey, items, purpose: str, silent: set) -> dict:
     out = {}
     for unit, req in items:
+        if (unit.target.key, req) in silent:                  # each silent item costs seconds, every pass
+            continue
         row = await survey.ask(unit, req, purpose=purpose, reuse=False)
+        if row["status"] == "no_response":
+            silent.add((unit.target.key, req))
         if row["status"] == "positive":
             out[unit.target.key, req.hex()] = (bytes.fromhex(row["reply"]), row["seq"])
     return out
+
+
+def follows(a: int, b: int, c: int, d: int) -> str | None:
+    """a, c = rest; b, d = action."""
+    gap = max(min(b, d) - max(a, c), min(a, c) - max(b, d))
+    if gap > 0 and gap >= 3 * max(abs(a - c), abs(b - d)):
+        return "yes"
+    if abs(a - b) <= 1 and abs(c - d) >= 32:
+        return "half"
+    return None
 
 
 def candidates(passes: list[dict]) -> list[dict]:
@@ -39,10 +55,14 @@ def candidates(passes: list[dict]) -> list[dict]:
         a, b, c, d = (p[key][0] for p in passes)
         if len({len(a), len(b), len(c), len(d)}) != 1:
             continue
-        changed = [i for i in range(len(a)) if a[i] == c[i] and b[i] == d[i] and a[i] != b[i]]
-        if changed:
-            found.append({"unit": key[0], "request": key[1], "bytes": changed, "rest": a.hex(), "active": b.hex(),
-                          "evidence": [p[key][1] for p in passes]})
+        results = {i: follows(a[i], b[i], c[i], d[i]) for i in range(len(a))}
+        for result in ("yes", "half"):
+            changed = [i for i, r in results.items() if r == result]
+            if changed:
+                rest, active = (a, b) if result == "yes" else (c, d)
+                found.append({"unit": key[0], "request": key[1], "result": result, "bytes": changed, "rest": rest.hex(),
+                              "active": active.hex(), "evidence": [p[key][1] for p in passes]})
+                break
     return found
 
 
@@ -52,6 +72,7 @@ async def run(survey: Survey, prompt) -> None:
         raise Stop("the engine must be off (ignition on) for this step")
     if not survey.readable():
         raise Stop("run steps 1 and 2 first, so there is something to compare")
+    silent: set = set()
     for name, how, keys in ACTIONS:
         items = survey.readable(set(keys))
         if not items:
@@ -67,9 +88,11 @@ async def run(survey: Survey, prompt) -> None:
             if text:
                 await prompt(text)
             survey.say("  reading, hold still ...")
-            passes.append(await snapshot(survey, items, f"guided {name} {number + 1}"))
+            passes.append(await snapshot(survey, items, f"guided {name} {number + 1}", silent))
         found = candidates(passes)
         survey.records.observation(kind="action", action=name, skipped=False, compared=len(items), candidates=found)
+        if any(f["result"] == "half" for f in found):
+            survey.say("  Something changed only the second time. Was it already pressed at the first REST? That is fine, carry on.")
         survey.say(f"  {len(found)} readings followed the {name}. You can let go")
     survey.finish("guided")
 
