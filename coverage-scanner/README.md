@@ -66,9 +66,15 @@ probably normal mode, so the scanner acknowledges messages even while it only li
 2. Closes ordinary diagnostics, waits 6 seconds, checks the battery again.
 3. Opens raw mode and its receive filter, one eighth of the IDs at a time, listening 3 seconds to each and sending nothing.
    The filter lasts only until raw mode closes. No CAN speed is set.
-4. Sends one coolant-temperature request. A second only if the first gets no answer. Never more.
-5. If broadcasts were found, prompts for pedals and reverse. Otherwise listens to all IDs for 5 more seconds.
+4. Opens the filter to all IDs and listens 5 seconds, sending nothing. That filter is then left untouched: one
+   coolant-temperature request (a second only if the first gets no answer, never more) and 10 more seconds of listening.
+5. If broadcasts were found, prompts for pedals and reverse.
 6. Closes raw mode. Ordinary diagnostics and the fault comparison run only if closing is confirmed.
+
+Signs of lost messages that rule out NONE SEEN: damaged or cut-off Bluetooth data, incomplete raw messages, a link check
+(the scanner's own battery-voltage reading, nothing goes to the car) that is late or unanswered, or periodic IDs arriving
+less often with all IDs open. Messages dropped inside the scanner cannot be counted directly. If a link check gets no reply
+before the request, nothing is sent.
 
 Only a coolant reply received after the request has completely left counts as an answer. `observations.jsonl` keeps the
 timing evidence for every ID: arrivals, separate moments, average gap, longest silence and the resulting pattern. The filter
@@ -79,9 +85,9 @@ Car parked, handbrake on, neutral, ignition on, engine off, driver's seat. Type 
 | Question | Answer | Meaning |
 |---|---|---|
 | Broadcasts at the socket? | YES | At least one ID arrived evenly through its whole 3-second window, before anything was sent |
-| | NONE SEEN | Only the engine's answer arrived. It proves the filter was open to the engine's ID only; for the other groups there is just the scanner's acknowledgement |
+| | NONE SEEN | Only the engine's answer arrived, through the all-IDs filter, with no sign of lost messages. Evidence against broadcasts, not proof: the answer confirms its own ID passes, not every other |
 | | UNCLEAR | Bursts, slow or uneven messages, or something the test or ordinary diagnostics may have caused |
-| | UNKNOWN | Nothing was received at all, so raw mode may not have been hearing the car |
+| | UNKNOWN | Nothing was received at all, or reception had problems, so broadcasts may have been missed |
 | Can raw mode send? | YES | The engine answered, so this mode is not silent |
 | | UNCLEAR | A coolant reply came, but one had also arrived before the request |
 | | NOT SHOWN | No answer. Not proof of silence |

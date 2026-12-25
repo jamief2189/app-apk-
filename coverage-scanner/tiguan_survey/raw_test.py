@@ -2,8 +2,12 @@
 
 Questions: do messages nobody asked for reach the diagnostic socket, and can this scanner's raw mode send?
 Raw mode starts with its receive filter closed to every ID but 7FF (firmware 1.2.2), so the filter has to be opened first.
-Order inside one raw session: open the filter to one eighth of the IDs at a time and listen without sending, then send one
-ordinary read (coolant temperature). An answer shows the filter was open to the engine's ID, and nothing about other IDs. If broadcasts exist, timed prompts mark
+Order inside one raw session: open the filter to one eighth of the IDs at a time and listen without sending; open it to all
+IDs, listen, send one ordinary read (coolant temperature) and listen again with that same filter untouched. An answer shows
+the filter was open to the engine's ID; it does not guarantee that every other ID passes.
+Messages dropped inside the scanner cannot be counted, so the link is checked with a battery-voltage query (answered by the
+scanner itself, nothing goes to the car) around each listening period, and any sign of loss rules out "none seen".
+If broadcasts exist, timed prompts mark
 pedal and lever use. Eighths, because every message at once may be more than Bluetooth can carry.
 
 This is NOT a passive test: raw mode is probably normal mode, so the scanner acknowledges messages even while it only
@@ -31,7 +35,7 @@ FRAME = (0x7E0).to_bytes(4, "little") + b"\x08" + bytes.fromhex("020105000000000
 SEND_RAW = b"\x21" + len(FRAME).to_bytes(2, "little") + FRAME
 MIN_VOLTS, MAX_SENDS = 12.0, 2
 SLICE, EVERYTHING = 0x700, 0                        # filter masks: which ID bits must match
-SETTLE, LISTEN, ANSWER, AFTER, QUIET = 6.0, 3.0, 1.0, 5.0, 0.5            # seconds
+SETTLE, LISTEN, BEFORE_ALL, ANSWER, AFTER, QUIET = 6.0, 3.0, 5.0, 1.0, 10.0, 0.5            # seconds
 GET_READY, HOLD = 3.0, 4.0
 ACTIONS = [("brake", "PRESS and HOLD the BRAKE pedal"), ("clutch", "Release the brake. PRESS and HOLD the CLUTCH pedal"),
            ("reverse", "Keep the clutch down and select REVERSE"), ("neutral", "Select NEUTRAL, then release the clutch"),
@@ -40,6 +44,9 @@ FAULT_UNITS = ("TP1F", "TP03", "7E0")
 MOMENT = 0.05        # messages closer together than this count as one arrival: Bluetooth delivers several at once
 MOMENTS = 4          # a periodic ID must arrive at this many separate moments ...
 STALL, UNEVEN = 0.3, 2.5   # ... with no silence, at either end or between, over 0.3 s or 2.5 average intervals
+SLOW_LINK = 1000     # ms; a link check slower than this means messages were queueing up
+KEPT = 0.8           # share of an ID's own-group rate that must survive with all IDs open
+ALL_BEFORE, ALL_AFTER = "before sending all IDs", "listening again"
 BUSY = 150           # messages per second; above this only one eighth of the IDs is recorded during the pedal prompts
 
 
@@ -64,6 +71,8 @@ class RawTestAdapter(ObdElevenAdapter):
         self.accepted = self.requests = 0                        # requests: how many have completely left for the scanner
         self.filter = None                                       # the confirmed filter, None while closed or changing
         self.phase_start = 0.0
+        self.filter_commands = self.odd = 0                      # odd: raw-mode data that is not a complete CAN message
+        self.links: list[dict] = []
 
     def _check(self, payload, transport) -> None:
         if payload == OPEN_RAW or (self.raw_open and (payload == SEND_RAW or payload in FILTERS)):
@@ -84,6 +93,17 @@ class RawTestAdapter(ObdElevenAdapter):
                 self.frames.append({"t": now, "at": now - self.phase_start, "phase": self.phase, "raw_line": self.records.raw_seq,
                                     "requests": self.requests, "filter": self.filter,
                                     "id": int.from_bytes(payload[4:8], "little") & 0x1FFFFFFF, "data": payload[9:]})
+            elif payload[:1] == b"\x21":
+                self.odd += 1
+
+    async def link_check(self, when: str) -> bool:
+        """Battery voltage from the scanner itself. A reply means the link is alive and shows how far behind it is."""
+        started = time.perf_counter()
+        volts = await self.voltage()
+        ms = round((time.perf_counter() - started) * 1000)
+        self.links.append({"when": when, "volts": volts, "ms": ms if volts is not None else None})
+        self.records.observation(kind="link_check", **self.links[-1])
+        return volts is not None
 
     async def close(self) -> None:
         if self.raw_open:
@@ -98,6 +118,7 @@ class RawTestAdapter(ObdElevenAdapter):
     async def set_filter(self, can_id: int, mask: int) -> bool:
         self.filter = None
         for command in filter_commands(can_id, mask):
+            self.filter_commands += 1
             if await self._command(command, None) is None:
                 return False
         self.filter = can_id, mask
@@ -185,7 +206,7 @@ async def faults(adapter) -> dict:
 
 
 async def raw_session(adapter, records, say) -> dict:
-    out = {"selected": False, "filter": None, "action_filter": None, "sends": 0, "accepted": 0, "answered": False, "answer_filter": None, "closed": None, "seconds": {}}
+    out = {"selected": False, "filter": None, "action_filter": None, "sends": 0, "accepted": 0, "answered": False, "answer_filter": None, "all_ids_held": None, "closed": None, "seconds": {}}
 
     async def phase(name, seconds, until=None):
         adapter.phase, adapter.phase_start, started = name, time.perf_counter(), time.monotonic()
@@ -197,6 +218,8 @@ async def raw_session(adapter, records, say) -> dict:
         out["seconds"][name] = round(out["seconds"].get(name, 0) + time.monotonic() - started, 3)
 
     adapter.frames, adapter.accepted, adapter.requests, adapter.filter, adapter.current = [], 0, 0, None, None
+    adapter.links, adapter.filter_commands, adapter.odd = [], 0, 0
+    damaged, broken = adapter.damaged, adapter.reader.broken
     adapter.raw_open, adapter.raw_used, adapter.phase = True, True, "opening"
     try:
         out["selected"] = await adapter._command(OPEN_RAW, None) is not None
@@ -210,10 +233,19 @@ async def raw_session(adapter, records, say) -> dict:
                 return out
             await phase(group(n << 8), LISTEN)
             say(f"  IDs {n}00-{n}FF: {len(adapter.frames) - seen} messages")
-        out["filter"] = True
+            if not await adapter.link_check(group(n << 8)):
+                return out                                       # a scanner that stops answering is sent nothing more
+        adapter.phase, seen = ALL_BEFORE, len(adapter.frames)
+        if not await adapter.set_filter(0, EVERYTHING):
+            out["filter"] = False
+            return out
+        out["filter"], held = True, adapter.filter_commands      # from here to the end of the listening the filter is not touched
+        say("Listening to all IDs at once, sending nothing ...")
+        await phase(ALL_BEFORE, BEFORE_ALL)
+        say(f"  all IDs: {len(adapter.frames) - seen} messages")
+        if not await adapter.link_check(ALL_BEFORE):
+            return out
         while out["sends"] < MAX_SENDS and not out["answered"]:
-            if out["sends"] and (not await adapter.set_filter(0, EVERYTHING) or any(map(is_answer, adapter.frames))):
-                break                                            # refused, or the first answer came late: send nothing more
             out["sends"] += 1
             say("Sending one coolant temperature request ...")
             adapter.phase, adapter.accepted = "after sending", 0
@@ -226,6 +258,11 @@ async def raw_session(adapter, records, say) -> dict:
         if answer and answer["filter"]:
             out["answer_filter"] = filter_name(*answer["filter"])
         say("  the engine ANSWERED; nothing more will be sent" if out["answered"] else "  no answer")
+        say(f"Listening to all IDs for {AFTER:.0f} more seconds, filter unchanged, sending nothing ...")
+        await phase(ALL_AFTER, AFTER)
+        out["all_ids_held"] = adapter.filter_commands == held and adapter.filter == (0, EVERYTHING)
+        if not await adapter.link_check(ALL_AFTER):
+            return out
         if broadcasts(adapter.frames, out["seconds"]):
             choice = action_filter(adapter.frames)
             if not await adapter.set_filter(*choice):
@@ -236,10 +273,10 @@ async def raw_session(adapter, records, say) -> dict:
                 say(f"  >>> {text}")
                 await phase(f"getting ready: {name}", GET_READY)
                 await phase(f"action: {name}", HOLD)
-        elif await adapter.set_filter(0, EVERYTHING):
-            say("Listening to all IDs once more, sending nothing ...")
-            await phase("listening again", AFTER)
+            await adapter.link_check("pedal prompts")
     finally:
+        out["damaged"], out["broken"], out["odd"] = adapter.damaged - damaged, adapter.reader.broken - broken, adapter.odd
+        out["links"] = adapter.links
         out["closed"] = await adapter.leave_raw()
     return out
 
@@ -292,7 +329,28 @@ def group(can_id: int) -> str:
 
 
 def broadcasts(frames: list[dict], seconds: dict) -> list[int]:
-    return [i for i, t in timings(frames, seconds).items() if t["pattern"] == "periodic"]
+    """IDs that were periodic before anything was sent, in their own group's window or with all IDs open."""
+    return sorted({i for phase in ("", ALL_BEFORE) for i, t in timings(frames, seconds, phase).items() if t["pattern"] == "periodic"})
+
+
+def losses(session: dict, frames: list[dict]) -> list[str]:
+    """Every sign that messages may have been lost or never delivered. Empty does not prove that none were."""
+    out = [f"{session[key]} {what}" for key, what in (("damaged", "damaged Bluetooth messages"), ("broken", "breaks in the Bluetooth data"),
+                                                     ("odd", "incomplete or refused raw messages")) if session.get(key)]
+    links = session.get("links", [])
+    dead, slow = [k["when"] for k in links if k["ms"] is None], [k["when"] for k in links if k["ms"] is not None and k["ms"] > SLOW_LINK]
+    if dead:
+        out.append("the scanner stopped answering after: " + ", ".join(dead))
+    if slow:
+        out.append("the scanner answered late after: " + ", ".join(slow))
+    if session["selected"] and session["filter"] and ALL_AFTER not in [k["when"] for k in links]:
+        out.append("the listening was not completed")
+    alone, together = timings(frames, session["seconds"]), timings(frames, session["seconds"], ALL_BEFORE)
+    rate = lambda t: t["count"] / t["window_ms"] if t and t["window_ms"] else 0
+    thinner = [i for i, t in alone.items() if t["pattern"] == "periodic" and rate(together.get(i)) < KEPT * rate(t)]
+    if thinner:
+        out.append(f"{len(thinner)} of the periodic IDs arrived less often, or not at all, with all IDs open")
+    return out
 
 
 def proof(session: dict) -> str:
@@ -300,31 +358,35 @@ def proof(session: dict) -> str:
     if not session["answered"]:
         return "The scanner accepted the filter commands, but that was not confirmed by an answer."
     if session["answer_filter"] == "all IDs":
-        return ("The answer came with the filter set to all IDs. It shows that 7E8 could get through that setting, "
-                "not that every ID could, nor that the eight separate groups worked.")
-    if session["answer_filter"]:
-        return (f"The answer proves only that {session['answer_filter']} was open to 7E8. For the other seven groups there is just the "
-                "scanner's word that it accepted the command.")
+        return ("The answer came with the filter set to all IDs. It confirms that 7E8 passes that setting; "
+                "it does not guarantee that every other ID does.")
     return "The answer came while the filter was being changed, so it does not show which setting was open."
 
 
 def conclude(session: dict, frames: list[dict], control: bool | None) -> dict:
     """Three separate answers. None of them is allowed to stand in for another."""
-    steady = broadcasts(frames, session["seconds"])
+    steady, lost = broadcasts(frames, session["seconds"]), losses(session, frames)
     before = [f for f in frames if early(f)]
     late = [f for f in frames if not early(f) and not is_answer(f)]
     if not session["selected"]:
         heard = ("UNKNOWN", "The scanner refused to open raw CAN, so it could not listen.")
+    elif session["filter"] is None and not steady:
+        heard = ("UNKNOWN", "The listening was cut short: " + "; ".join(lost) + ". Nothing was sent.")
     elif not session["filter"] and not steady:
         heard = ("UNKNOWN", "The scanner refused to open its receive filter, so it could not listen properly.")
     elif steady:
-        heard = ("YES", f"{len(steady)} message IDs arrived evenly through their whole listening window, before the test sent anything.")
+        heard = ("YES", f"{len(steady)} message IDs arrived evenly through a whole listening window, before the test sent anything.")
     elif before:
         heard = ("UNCLEAR", "Messages arrived before sending, but none arrived evenly through its listening window. Bursts, slow messages and leftovers of ordinary diagnostics look like this. See the timing below.")
     elif late:
         heard = ("UNCLEAR", "Nothing arrived before sending, but messages other than the engine's answer came afterwards. The request may have caused them.")
+    elif session["selected"] and lost:
+        heard = ("UNKNOWN", "Nothing but at most the engine's answer arrived, but reception had problems, so broadcasts may have been missed: " + "; ".join(lost) + ".")
+    elif session["answered"] and session["answer_filter"] == "all IDs" and session["all_ids_held"]:
+        heard = ("NONE SEEN", "Only the engine's answer arrived, the scanner kept responding and no sign of lost messages was found. "
+                              "This is evidence against broadcasts at the socket, not proof. " + proof(session))
     elif session["answered"]:
-        heard = ("NONE SEEN", "Only the engine's answer arrived. " + proof(session))
+        heard = ("UNKNOWN", "Only the engine's answer arrived, but it is not certain that the filter stayed open to all IDs.")
     else:
         heard = ("UNKNOWN", "Nothing at all was received, not even the engine's answer, so it is not known whether raw mode was hearing the car.")
     if session["answered"] and any(map(is_coolant, before)):
@@ -374,7 +436,7 @@ async def run(adapter, records, say=print) -> tuple[dict, str]:
         for f in frames:
             records.observation(kind="can", id=f"{f['id']:X}", data=f["data"].hex(), phase=f["phase"], at_ms=round(f["at"] * 1000, 1),
                                 requests_sent=f["requests"], filter=filter_name(*f["filter"]) if f["filter"] else None, raw_line=f["raw_line"])
-        for name in ("", "listening again"):
+        for name in ("", ALL_BEFORE, ALL_AFTER):
             for can_id, evidence in timings(frames, session["seconds"], name).items():
                 records.observation(kind="timing", id=f"{can_id:X}", phase=name or group(can_id), **evidence)
         records.observation(kind="raw_session", **session)
@@ -383,6 +445,8 @@ async def run(adapter, records, say=print) -> tuple[dict, str]:
             say("Raw mode confirmed closed. Checking ordinary diagnostics and faults ...")
             control = await exact(adapter, b"\x01\x0c", 2) is not None
             after = await faults(adapter)
+        lost = losses(session, frames)
+        records.observation(kind="reception", signs_of_loss=lost, links=session["links"])
         result = conclude(session, frames, control)
         changes = []
         for key in FAULT_UNITS if after else ():
@@ -398,7 +462,10 @@ async def run(adapter, records, say=print) -> tuple[dict, str]:
         lines += ["", f"Firmware tested: {info['firmware'] or 'not reported'}   Battery before raw mode: {volts} V",
                   "How the filter commands work is known from firmware 1.2.2 only.",
                   f"Requests sent in raw mode: {session['sends']}   Listening time: {sum(session['seconds'].values()):.0f} s, of which {sum(v for k, v in session['seconds'].items() if k.startswith('before')):.0f} s before sending",
-                  "Receive filter: " + (proof(session) if session["filter"] else "NOT opened"),
+                  "Receive filter: " + (proof(session) if session["filter"] else "not opened to all IDs"),
+                  "Same all-IDs filter through the request and the listening after it: " + {True: "yes", False: "NO", None: "not reached"}[session["all_ids_held"]],
+                  "Signs of lost messages: " + ("; ".join(lost) if lost else "none (messages dropped inside the scanner cannot be counted)"),
+                  "Link checks: " + (", ".join("no reply" if k["ms"] is None else f"{k['ms']} ms" for k in session["links"]) or "none"),
                   *([f"Pedal prompts recorded: {session['action_filter']}"] if session["action_filter"] else []),
                   "Raw mode closed: " + ("confirmed" if session["closed"] else "NOT CONFIRMED. Ordinary diagnostics were not run. UNPLUG the scanner for 10 seconds."),
                   "Ordinary reading afterwards: " + ("not tried" if control is None else "works" if control else "FAILED. Unplug the scanner for 10 seconds."),
@@ -413,7 +480,7 @@ async def run(adapter, records, say=print) -> tuple[dict, str]:
 def main() -> None:
     demo = "--demo" in sys.argv
     print("Raw CAN test" + (" (DEMO: pretend car)" if demo else "") + "\n\n"
-          "This is NOT a passive test. It opens raw CAN once, listens for 24 seconds, and sends one ordinary read\n"
+          "This is NOT a passive test. It opens raw CAN once, listens for about 40 seconds, and sends one ordinary read\n"
           "request (a second only if the first gets no answer). It changes no car settings and clears nothing. If broadcasts are found it asks\n"
           "you to press pedals and select reverse, so sit in the driver's seat.\n")
     if not demo and input("Car PARKED, handbrake ON, NEUTRAL, ignition ON, engine OFF. Type TEST to go on: ").strip().upper() != "TEST":

@@ -152,10 +152,11 @@ class RawSimulatedClient(SimulatedClient):
     """For raw_test only: also has a raw mode. late = broadcasts start only after the request; stuck = raw mode never closes.
     Like the real 1.2.2 firmware, raw mode starts with its receive filter closed to everything but 7FF."""
 
-    def __init__(self, car, answers=True, broadcasts=(), once=(), late=False, refuse_raw=False, stuck=False, ignore_first=False, filter_works=True, refuse_filter=False, stale=False, **kwargs):
+    def __init__(self, car, answers=True, broadcasts=(), once=(), late=False, refuse_raw=False, stuck=False, ignore_first=False, filter_works=True, refuse_filter=False, stale=False, deaf_after=None, drop_all=0, damage_raw=False, **kwargs):
         super().__init__(car, **kwargs)
         self.answers, self.broadcasts, self.once, self.late = answers, broadcasts, once, late
         self.refuse_raw, self.stuck, self.ignore_first, self.requests = refuse_raw, stuck, ignore_first, 0
+        self.deaf_after, self.checks, self.drop_all, self.damage_raw = deaf_after, 0, drop_all, damage_raw
         self.stale = stale                                       # a coolant reply is already there before the request
         self.filter_works, self.refuse_filter, self.pending, self.filter = filter_works, refuse_filter, 0x7FF, (0x7FF, 0x7FF)
         self.stream, self.task, self.trouble = framing.FrameReader(), None, []
@@ -163,6 +164,10 @@ class RawSimulatedClient(SimulatedClient):
     def _frame(self, can_id, data):
         if (can_id ^ self.filter[0]) & self.filter[1]:
             return
+        if self.drop_all and not self.filter[1] and can_id != 0x7E8:
+            self.dropped = getattr(self, "dropped", 0) + 1
+            if self.dropped % self.drop_all:
+                return                                           # too much at once: most messages are lost in the scanner
         body = can_id.to_bytes(4, "little") + bytes([len(data)]) + data
         self._send(b"\x21\x00" + len(body).to_bytes(2, "little") + body)
 
@@ -180,6 +185,14 @@ class RawSimulatedClient(SimulatedClient):
         if not bodies:
             return                                               # first half of a message sent in two writes
         p = framing.decode_body(bodies[0])
+        if self.kind == "raw" and p == b"\x15":
+            self.sent.append(p)
+            self.checks += 1
+            if self.damage_raw and self.checks == 9:
+                self.callback(None, bytes.fromhex("0f81aabbccdd04"))
+            if self.deaf_after is None or self.checks <= self.deaf_after:
+                self._send(b"\x15\x00" + bytes(self.car.volts))
+            return
         if self.kind == "raw" and p[0] == 0x22 and p[1] in (1, 2):
             self.sent.append(p)
             if self.refuse_filter:

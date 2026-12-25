@@ -113,7 +113,7 @@ class ObdElevenAdapter(Adapter):
         self.current: Target | None = None
 
     async def open(self) -> None:
-        self.reader, self.queue, self.current = framing.FrameReader(), asyncio.Queue(), None
+        self.reader, self.queue, self.current, self.damaged = framing.FrameReader(), asyncio.Queue(), None, 0
         self.client = await self.connect()
         char = next((c for s in self.client.services if s.uuid.lower() == framing.SERVICE_UUID
                      for c in s.characteristics if c.uuid.lower() == framing.CHAR_UUID), None)
@@ -142,6 +142,7 @@ class ObdElevenAdapter(Adapter):
     def _notify(self, _char, data) -> None:
         raw = bytes(data)
         payloads = [framing.decode_body(b) for b in self.reader.feed(raw)]
+        self.damaged += payloads.count(None)
         self.records.raw("rx", wire=raw.hex(), payloads=[p.hex() if p is not None else None for p in payloads])
         for payload in payloads:
             if payload:                       # None = damaged frame: kept as raw evidence, never used

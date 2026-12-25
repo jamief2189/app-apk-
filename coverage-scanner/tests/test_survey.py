@@ -101,7 +101,7 @@ class RawTests(Case):
             return self.client
         records = Records(self.folder)
         self.addCleanup(records.close)
-        with mock.patch.multiple(raw_test, SETTLE=0.02, LISTEN=0.15, MOMENT=0.005, ANSWER=0.1, AFTER=0.1, QUIET=0.05, GET_READY=0.02, HOLD=0.05):
+        with mock.patch.multiple(raw_test, SETTLE=0.02, LISTEN=0.15, BEFORE_ALL=0.15, MOMENT=0.005, ANSWER=0.1, AFTER=0.1, QUIET=0.05, GET_READY=0.02, HOLD=0.05):
             adapter = (adapter_class or raw_test.RawTestAdapter)(connect, records, setup_timeout=0.15)
             result, self.text = asyncio.run(raw_test.run(adapter, records, say=lambda _t: None))
         self.assertEqual(self.client.trouble, [])
@@ -150,7 +150,7 @@ class RawTests(Case):
     def test_a_burst_is_not_a_broadcast(self):
         self.assertEqual(self.check(once=(0x300,) * 20)[0][0], "UNCLEAR")
         timing = [o for o in read_lines(self.folder / "observations.jsonl") if o["kind"] == "timing"]
-        self.assertEqual([(o["id"], o["count"], o["pattern"]) for o in timing if o["id"] == "300"], [("300", 20, "irregular")])
+        self.assertEqual([(o["id"], o["count"], o["pattern"]) for o in timing if o["id"] == "300"], [("300", 20, "irregular")] * 2)   # own group, then all IDs
 
     def test_timing_rule(self):
         from tiguan_survey.raw_test import timing
@@ -170,11 +170,58 @@ class RawTests(Case):
 
     def test_an_answer_is_only_claimed_to_prove_its_own_filter(self):
         self.check()
-        self.assertIn("proves only that 700-7FF was open to 7E8", self.text)
-        self.assertIn("other seven groups", self.text)
-        self.assertNotIn("proves the receive filter was open", self.text)
-        self.check(ignore_first=True)
-        self.assertIn("with the filter set to all IDs", self.text)
+        self.assertIn("confirms that 7E8 passes that setting", self.text)
+        self.assertIn("does not guarantee that every other ID does", self.text)
+        self.assertIn("evidence against broadcasts at the socket, not proof", self.text)
+
+    def test_filter_is_all_ids_and_untouched_from_before_the_request(self):
+        for kwargs in ({}, {"ignore_first": True}, {"broadcasts": (0x1A0,)}):
+            with self.subTest(kwargs):
+                self.check(**kwargs)
+                sent = self.client.sent
+                first = sent.index(self.REQUEST)
+                before = [p for p in sent[:first] if p[:1] == b"\x22" and p[1] in (1, 2)][-2:]
+                self.assertEqual(before, [bytes.fromhex("22010000000000"), bytes.fromhex("2202000000000000")])
+                after = sent[first:]
+                listened = [i for i, p in enumerate(after) if p == b"\x15"][0]      # link check after the listening
+                self.assertEqual(set(after[:listened]), {self.REQUEST})
+                self.assertIn("listening after it: yes", self.text)
+
+    def test_any_sign_of_loss_rules_out_none_seen(self):
+        self.assertEqual(self.check(damage_raw=True), (("UNKNOWN", "YES", "NOT TESTED"), 1))
+        self.assertIn("1 damaged Bluetooth messages", self.text)
+        self.assertEqual(self.check(deaf_after=9)[0][0], "UNKNOWN")
+        self.assertIn("stopped answering", self.text)
+
+    def test_every_sign_of_loss_blocks_none_seen(self):
+        from tiguan_survey.raw_test import ALL_AFTER, conclude
+        good = {"selected": True, "filter": True, "answered": True, "accepted": 1, "answer_filter": "all IDs", "all_ids_held": True, "damaged": 0,
+                "broken": 0, "odd": 0, "seconds": {}, "links": [{"when": ALL_AFTER, "volts": 12.5, "ms": 30}]}
+        heard = lambda **change: conclude({**good, **change}, [], True)["broadcasts"][0]
+        self.assertEqual(heard(), "NONE SEEN")
+        for change in ({"damaged": 1}, {"broken": 1}, {"odd": 1}, {"links": []}, {"links": [{"when": ALL_AFTER, "volts": None, "ms": None}]},
+                       {"links": [{"when": ALL_AFTER, "volts": 12.5, "ms": 1500}]}, {"all_ids_held": False}, {"answer_filter": None}, {"answered": False}):
+            with self.subTest(change):
+                self.assertEqual(heard(**change), "UNKNOWN")
+
+    def test_a_silent_link_stops_the_test_before_the_request(self):
+        for checks in (0, 3, 8):
+            with self.subTest(checks):
+                self.assertEqual(self.check(deaf_after=checks)[1], 0)
+
+    def test_messages_lost_at_full_load_are_reported_and_still_count_as_seen(self):
+        self.assertEqual(self.check(broadcasts=(0x1A0, 0x280), drop_all=10)[0][0], "YES")
+        self.assertIn("arrived less often", self.text)
+
+    def test_cut_off_bluetooth_data_is_counted(self):
+        reader = framing.FrameReader()
+        whole = framing.encode(b"\x15")
+        reader.feed(whole + whole)
+        self.assertEqual(reader.broken, 0)
+        reader.feed(whole[:4] + whole)
+        self.assertEqual(reader.broken, 1)
+        reader.feed(whole[3:4] + whole)
+        self.assertEqual(reader.broken, 2)
 
     def test_closed_filter_is_never_reported_as_no_broadcasts(self):
         """What happened on the car: raw mode opened, but its filter hid the broadcasts and the engine's answer."""

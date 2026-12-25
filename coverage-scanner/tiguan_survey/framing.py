@@ -51,6 +51,7 @@ class FrameReader:
 
     def __init__(self, limit: int = 8192):
         self.limit, self.buffer, self.inside, self.escaped = limit, bytearray(), False, False
+        self.broken = 0                                          # frames cut short, or bytes that belong to no frame
 
     def feed(self, packet: bytes) -> list[bytes]:
         done = []
@@ -59,9 +60,11 @@ class FrameReader:
                 self.buffer.append(value)
                 self.escaped = False
             elif value == 0x0F:
+                self.broken += self.inside
                 self.buffer.clear()
                 self.inside = True
             elif not self.inside:
+                self.broken += 1
                 continue
             elif value == 0x05:
                 self.escaped = True
@@ -72,4 +75,5 @@ class FrameReader:
                 self.buffer.append(value)
             if len(self.buffer) > self.limit:
                 self.inside = self.escaped = False
+                self.broken += 1
         return done
