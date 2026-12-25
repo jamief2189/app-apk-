@@ -1,7 +1,7 @@
 # Why passive CAN is switched off
 
 Rule for the survey: no passive CAN on the car unless listen-only operation is established for the
-adapter and firmware actually in use. **It is not established for the owner's adapter (firmware 1.0.5).**
+adapter and firmware actually in use. **The owner's adapter (firmware 1.0.5) fails this: its raw mode can send.**
 
 ## What is known about 1.0.5
 No 1.0.5 image or documentation was found, so its CAN mode cannot be examined. The adapter answers the commands
@@ -29,15 +29,23 @@ filters, so earlier emulator runs wrongly showed messages arriving. `21 00` afte
 message left: the firmware gives it even when the emulated controller never sends.
 
 ## Does the socket carry broadcast messages?
-Not established. The first test on the real adapter (firmware 1.0.5, 25 December 2026) heard nothing, not even an answer
-from the engine, with no new faults in the three units compared. With the filter applied, the 1.2.2 image behaves exactly
-the same, so that test says nothing about the socket. Nor do the 206 short raw openings in older captures.
+**None seen, on the real car and adapter (firmware 1.0.5, 25 December 2026, ignition on, engine off).** With the filter open
+the test listened for 29 seconds before sending anything (3 seconds per group of IDs, then 5 with all IDs) and 10 seconds after
+one request. Only the engine's answer arrived. No sign of lost messages; ten of ten link checks answered in 110 to 132 ms;
+no new faults in the gateway, ABS and engine.
+
+- The filter commands work on 1.0.5: the same request got no answer in the earlier test, which left the filter closed.
+- Raw mode is **not silent** on 1.0.5: the engine answered a message sent in it.
+- If the filter is an ID and mask as on 1.2.2, 7E8 passing with ID 0 means every bit set in 7E8 was being ignored, so any ID
+  made only of those bits passes too. That includes 1A0, 280, 288, 320, 420 and 4A0. This is an inference, not a guarantee
+  for every ID.
+- Not covered: 29-bit IDs, and messages sent only with the engine running or the car moving.
 
 ## Testing the real adapter
 The owner has since approved one raw CAN session on the real adapter without proof of silence. `tiguan_survey/raw_test.py`
 (see README) opens the filter, listens first, sends one ordinary read, and answers separately: do broadcasts arrive, can raw mode send, and
 is there a silent setting (always "not tested"). An answer from the engine proves raw mode is not silent; no answer
-proves nothing.
+proves nothing. Result: it is not silent, and no broadcasts were seen, so passive CAN is closed for this adapter and car.
 
 ## Consequence
 `policy.py` refuses `20 01` and `20 07` for the survey; only the raw CAN test may open `20 01`. Polling over ISO-TP and TP2.0 is unaffected. `Capabilities.passive_can` lets a
