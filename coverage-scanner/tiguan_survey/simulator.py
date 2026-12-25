@@ -5,6 +5,7 @@ something that is not a plain read, independently of policy.py.
 """
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 from . import framing
@@ -148,16 +149,25 @@ class SimulatedClient:
 
 
 class RawSimulatedClient(SimulatedClient):
-    """For mode_test only: also has a raw mode, which either sends (normal) or cannot (silent)."""
+    """For raw_test only: also has a raw mode. late = broadcasts start only after the request; stuck = raw mode never closes."""
 
-    def __init__(self, car, silent_raw=False, broadcasts=(), refuse_raw=False, **kwargs):
+    def __init__(self, car, answers=True, broadcasts=(), once=(), late=False, refuse_raw=False, stuck=False, ignore_first=False, **kwargs):
         super().__init__(car, **kwargs)
-        self.silent_raw, self.broadcasts, self.refuse_raw = silent_raw, broadcasts, refuse_raw
-        self.stream = framing.FrameReader()
+        self.answers, self.broadcasts, self.once, self.late = answers, broadcasts, once, late
+        self.refuse_raw, self.stuck, self.ignore_first, self.requests = refuse_raw, stuck, ignore_first, 0
+        self.stream, self.task, self.trouble = framing.FrameReader(), None, []
 
     def _frame(self, can_id, data):
         body = can_id.to_bytes(4, "little") + bytes([len(data)]) + data
         self._send(b"\x21\x00" + len(body).to_bytes(2, "little") + body)
+
+    async def _broadcast(self):
+        n = 0
+        while self.kind == "raw" and self.is_connected:
+            for can_id in self.broadcasts:
+                self._frame(can_id, bytes([n % 256]) + bytes(7))
+            n += 1
+            await asyncio.sleep(0.01)
 
     async def write_gatt_char(self, char, wire, response=True):
         assert self.is_connected and len(wire) <= 20
@@ -165,6 +175,11 @@ class RawSimulatedClient(SimulatedClient):
         if not bodies:
             return                                               # first half of a message sent in two writes
         p = framing.decode_body(bodies[0])
+        if self.kind == "raw" and p not in (b"\x20\x00", bytes.fromhex("210d00e0070000080201050000000000")):
+            self.trouble.append(p.hex())                         # ordinary diagnostics while raw mode is open
+        if self.kind == "raw" and p == b"\x20\x00" and self.stuck:
+            self.sent.append(p)
+            return self._send(b"\x20\xff")
         if p != b"\x20\x01" and not (self.kind == "raw" and p[0] == 0x21):
             return await super().write_gatt_char(char, wire, response)
         self.sent.append(p)
@@ -172,10 +187,15 @@ class RawSimulatedClient(SimulatedClient):
             if self.refuse_raw:
                 return self._send(b"\x20\xff")
             self.kind = "raw"
-            return self._send(b"\x20\x00")
-        assert p == bytes.fromhex("210d00e0070000080201050000000000"), "only the one raw read is allowed"
+            self._send(b"\x20\x00")
+            for can_id in self.once:
+                self._frame(can_id, b"\xa8")
+            if not self.late:
+                self.task = asyncio.ensure_future(self._broadcast())
+            return
+        self.requests += 1
         self._send(b"\x21\x00")
-        for can_id in self.broadcasts:
-            self._frame(can_id, bytes(8))
-        if not self.silent_raw:
+        if self.late:
+            self.task = asyncio.ensure_future(self._broadcast())
+        if self.answers and not (self.ignore_first and self.requests == 1):
             self._frame(0x7E8, b"\x03\x41\x05\x31" + bytes(4))

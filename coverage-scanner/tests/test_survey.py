@@ -88,52 +88,105 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(asyncio.run(other.request(target, bytes.fromhex("22100c"))).ok)
 
 
-class ModeTests(Case):
-    """The scanner mode check: the only code that may open raw CAN."""
+class RawTests(Case):
+    """The raw CAN test: the only code that may open raw CAN."""
+    REQUEST = bytes.fromhex("210d00e0070000080201050000000000")
 
-    def check(self, car=None, **kwargs):
-        from tiguan_survey import mode_test
+    def check(self, car=None, adapter_class=None, **kwargs):
+        from unittest import mock
+        from tiguan_survey import raw_test
         from tiguan_survey.simulator import RawSimulatedClient
-        mode_test.LISTEN = 0.1
         self.client = RawSimulatedClient(car or SimulatedCar(), **kwargs)
         async def connect():
             return self.client
         records = Records(self.folder)
         self.addCleanup(records.close)
-        return asyncio.run(mode_test.run(mode_test.ModeTestAdapter(connect, records, setup_timeout=0.15), records, say=lambda _t: None))
+        with mock.patch.multiple(raw_test, SETTLE=0.02, BEFORE=0.15, ANSWER=0.1, AFTER=0.1, QUIET=0.05, GET_READY=0.02, HOLD=0.05):
+            adapter = (adapter_class or raw_test.RawTestAdapter)(connect, records, setup_timeout=0.15)
+            result, self.text = asyncio.run(raw_test.run(adapter, records, say=lambda _t: None))
+        self.assertEqual(self.client.trouble, [])
+        self.assertLessEqual(self.client.sent.count(b"\x20\x01"), 1)
+        return tuple(result[k][0] for k in ("broadcasts", "can_send", "silent_setting")), self.client.sent.count(self.REQUEST)
 
-    def test_normal_mode_is_proven_not_silent(self):
-        name, text = self.check(broadcasts=(0x1A0, 0x280))
-        self.assertEqual((name, self.client.sent.count(b"\x20\x01")), ("NOT SILENT", 3))
-        self.assertIn("6, from IDs 1A0, 280", text)
-        self.assertIn("ABS and gateway: none", text)
-        self.assertEqual(self.client.sent[-1], b"\x20\x00")
+    def test_no_broadcasts_and_one_request(self):
+        self.assertEqual(self.check(), (("NONE SEEN", "YES", "NOT TESTED"), 1))
+        self.assertIn("Raw mode closed: confirmed", self.text)
+        self.assertIn("engine: no change", self.text)
 
-    def test_silence_is_never_called_safe_and_is_not_repeated(self):
-        name, text = self.check(silent_raw=True)
-        self.assertEqual((name, self.client.sent.count(b"\x20\x01")), ("NOT PROVEN", 1))
-        self.assertIn("NOT proof", text)
+    def test_broadcasts_are_heard_before_anything_is_sent(self):
+        self.assertEqual(self.check(broadcasts=(0x1A0, 0x280)), (("YES", "YES", "NOT TESTED"), 1))
+        phases = [o["phase"] for o in read_lines(self.folder / "observations.jsonl") if o["kind"] == "can" and o["id"] == "1A0"]
+        self.assertGreaterEqual(phases.count("before sending"), 5)
+        self.assertIn("action: brake", phases)
 
-    def test_refused_raw_mode(self):
-        self.assertEqual(self.check(refuse_raw=True)[0], "NO RAW MODE")
-        self.assertFalse([p for p in self.client.sent if p[:1] == b"\x21" and len(p) == 16])
+    def test_broadcasts_without_an_answer(self):
+        self.assertEqual(self.check(broadcasts=(0x1A0,), answers=False), (("YES", "NOT SHOWN", "NOT TESTED"), 2))
 
-    def test_running_engine_moving_car_or_low_battery_never_opens_raw(self):
-        from tiguan_survey.mode_test import CannotTest
-        for field, value in (("rpm", 800), ("speed", 5), ("volts", (11, 90))):
-            car = SimulatedCar()
+    def test_messages_caused_by_the_request_or_left_over_are_unclear(self):
+        self.assertEqual(self.check(broadcasts=(0x1A0,), late=True)[0][0], "UNCLEAR")
+
+    def test_leftovers_are_unclear(self):
+        self.assertEqual(self.check(once=(0x300,))[0][0], "UNCLEAR")
+
+    def test_nothing_received_is_unknown_and_stops_after_two_requests(self):
+        self.assertEqual(self.check(answers=False), (("UNKNOWN", "NOT SHOWN", "NOT TESTED"), 2))
+
+    def test_second_request_only_when_the_first_is_lost(self):
+        self.assertEqual(self.check(ignore_first=True), (("NONE SEEN", "YES", "NOT TESTED"), 2))
+
+    def test_refused_raw_mode_sends_nothing(self):
+        self.assertEqual(self.check(refuse_raw=True), (("UNKNOWN", "UNKNOWN", "NOT TESTED"), 0))
+
+    def test_ordinary_diagnostics_never_resume_unless_closing_is_confirmed(self):
+        self.check(stuck=True)                                   # check() fails if anything ordinary is sent while raw is open
+        self.assertIn("NOT CONFIRMED", self.text)
+        self.assertIn("not checked afterwards", self.text)
+
+    def test_unsafe_or_incomplete_readings_never_open_raw(self):
+        from tiguan_survey.raw_test import CannotTest
+        class Odd(SimulatedCar):
+            odd = {}
+            def pid(self, n):
+                return self.odd.get(n, super().pid(n))
+        for field, value in (("rpm", 800), ("speed", 5), ("volts", (11, 99)), ("odd", {0x0C: b""}), ("odd", {0x0C: b"\0"}),
+                             ("odd", {0x0C: bytes(3)}), ("odd", {0x0D: b""}), ("odd", {0x0D: bytes(2)})):
+            car = Odd()
             setattr(car, field, value)
-            with self.subTest(field), self.assertRaises(CannotTest):
+            with self.subTest(field, value=value), self.assertRaises(CannotTest):
                 self.check(car)
             self.assertNotIn(b"\x20\x01", self.client.sent)
 
+    def test_bluetooth_drop_in_raw_mode_is_noticed(self):
+        from tiguan_survey.adapters import Disconnected
+        from tiguan_survey.raw_test import RawTestAdapter
+        made = []
+        class Dropping(RawTestAdapter):
+            async def send_once(self):
+                made.append(self)
+                self.client.is_connected = False
+                await super().send_once()
+        with self.assertRaises((Disconnected, AssertionError)):
+            self.check(adapter_class=Dropping, broadcasts=(0x1A0,))
+        self.assertTrue(made[0].raw_used and not made[0].raw_open)
+
+    def test_voltage_is_rechecked_just_before_raw(self):
+        from tiguan_survey.raw_test import CannotTest, RawTestAdapter
+        class Sagging(RawTestAdapter):
+            reads = 0
+            async def voltage(self):
+                self.reads += 1
+                return 12.3 if self.reads == 1 else 11.9
+        with self.assertRaises(CannotTest):
+            self.check(adapter_class=Sagging)
+        self.assertNotIn(b"\x20\x01", self.client.sent)
+
     def test_only_the_two_extra_commands_are_allowed(self):
-        from tiguan_survey import mode_test
-        adapter = mode_test.ModeTestAdapter(None, None)
+        from tiguan_survey import raw_test
+        adapter = raw_test.RawTestAdapter(None, None)
         with self.assertRaises(policy.Refused):
-            adapter._check(mode_test.SEND_RAW, None)              # raw mode is not open
+            adapter._check(raw_test.SEND_RAW, None)               # raw mode is not open
         adapter.raw_open = True
-        adapter._check(mode_test.SEND_RAW, None)
+        adapter._check(raw_test.SEND_RAW, None)
         for payload in ("220003", "220103000000", "2007", "2004", "210d00e0070000080314ffffff000000", "210d00df070000080201050000000000"):
             with self.subTest(payload), self.assertRaises(policy.Refused):
                 adapter._check(bytes.fromhex(payload), None)

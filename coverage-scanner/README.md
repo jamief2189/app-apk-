@@ -5,7 +5,7 @@ measurements and fault details the car will give, and marks the ones Atlas does 
 It does not change Atlas or the original Tiguan-ReadOnly scanner.
 
 The survey cannot clear faults, change settings, run output tests or open raw CAN: `tiguan_survey/policy.py`
-lists the only requests it can send. The separate scanner mode check below is the one exception for raw CAN. See `PASSIVE-CAN.md` for why passive CAN is off.
+lists the only requests it can send. The separate raw CAN test below is the one exception for raw CAN. See `PASSIVE-CAN.md` for why passive CAN is off.
 
 ## Before you go to the car
 
@@ -57,23 +57,30 @@ Send back the file ending `-send-to-Claude.zip` from the `results` folder. It ho
 The tool never asks for the VIN and does not log the scanner address. An unknown item could still
 return VIN-like text; the summary says so if one does.
 
-## Scanner mode check (separate, optional)
+## Raw CAN test (separate, optional)
 
-`4-Scanner-Mode-Check.cmd` asks one question: is this scanner's raw CAN mode silent? A silent controller cannot
-send, so it opens raw mode, sends one ordinary coolant-temperature request and sees whether the engine answers.
+`4-Raw-CAN-Test.cmd` gathers as much as one raw CAN session safely can. **It is not a passive test**: raw mode is
+probably normal mode, so the scanner acknowledges messages even while it only listens.
 
-**It is not a passive test.** It opens raw mode for about a second, up to three times, and that mode is probably
-normal mode. It can send only that one message, never sets a CAN speed, stops after the first round without an
-answer, and compares the engine, ABS and gateway fault lists before and after.
+1. Checks: battery at least 12.0 V, engine speed and road speed complete and exactly zero, fault lists read.
+2. Closes ordinary diagnostics, waits 6 seconds, checks the battery again.
+3. Opens raw mode and listens for 3 seconds, sending nothing.
+4. Sends one coolant-temperature request. A second only if the first gets no answer. Never more.
+5. Listens for 10 more seconds if anything was heard. If broadcasts were found, prompts for pedals and reverse.
+6. Closes raw mode. Ordinary diagnostics and the fault comparison run only if closing is confirmed.
 
-Car parked, handbrake on, neutral, ignition on, engine off, battery at least 12.0 V. Type `TEST` to start.
+Car parked, handbrake on, neutral, ignition on, engine off, driver's seat. Type `TEST` to start.
 
-| Result | Meaning |
-|---|---|
-| NOT SILENT | Proven: raw mode sends, so it is not listen-only |
-| NOT PROVEN | No answer. Could be silent, could be another reason. Not proof that listening is safe |
-| NO RAW MODE | The scanner refuses raw CAN |
-| NO RESULT | Something else failed; the test says what |
+| Question | Answer | Meaning |
+|---|---|---|
+| Broadcasts at the socket? | YES | IDs repeated steadily before anything was sent |
+| | NONE SEEN | Raw mode received the engine's answer and nothing else |
+| | UNCLEAR | Something arrived that the test or ordinary diagnostics may have caused |
+| | UNKNOWN | Nothing was received at all, so raw mode may not have been hearing the car |
+| Can raw mode send? | YES | The engine answered, so this mode is not silent |
+| | NOT SHOWN | No answer. Not proof of silence |
+| | UNKNOWN | The sending check did not run properly |
+| Separate silent setting? | NOT TESTED | Always. None is known, and commands are not guessed on a real scanner |
 
 ## How results are labelled
 

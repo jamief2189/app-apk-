@@ -1,6 +1,6 @@
 # Why passive CAN is switched off
 
-Rule for this experiment: no passive CAN on the car unless listen-only operation is established for the
+Rule for the survey: no passive CAN on the car unless listen-only operation is established for the
 adapter and firmware actually in use. **It is not established for the owner's adapter (firmware 1.0.5).**
 
 ## What is known about 1.0.5
@@ -26,11 +26,12 @@ Not established. A hint: 206 captures from the real car briefly open raw CAN (ab
 contains an unrequested message. It is weak evidence: in the emulator only 5 of 20 windows that short delivered a frame,
 and it assumes 1.0.5 passes messages on in raw mode as 1.2.2 does.
 
-## Settling it for a real adapter
-`tiguan_survey/mode_test.py` (see README) can prove that raw mode is **not** silent, because a silent controller
-cannot get an answer. It cannot prove the opposite. Run against the 1.2.2 image in the emulator it reports NOT SILENT,
-and with the internal silent option forced on it reports NOT PROVEN.
+## Testing the real adapter
+The owner has since approved one raw CAN session on the real adapter without proof of silence. `tiguan_survey/raw_test.py`
+(see README) listens first, sends one ordinary read, and answers separately: do broadcasts arrive, can raw mode send, and
+is there a silent setting (always "not tested"). An answer from the engine proves raw mode is not silent; no answer
+proves nothing.
 
 ## Consequence
-`policy.py` refuses `20 01` and `20 07` for the survey; only the mode check may open `20 01`. Polling over ISO-TP and TP2.0 is unaffected. `Capabilities.passive_can` lets a
+`policy.py` refuses `20 01` and `20 07` for the survey; only the raw CAN test may open `20 01`. Polling over ISO-TP and TP2.0 is unaffected. `Capabilities.passive_can` lets a
 different adapter that can prove listen-only operation offer it, so this is a limit of one adapter, not of the design.
