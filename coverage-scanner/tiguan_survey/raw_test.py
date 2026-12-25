@@ -3,7 +3,7 @@
 Questions: do messages nobody asked for reach the diagnostic socket, and can this scanner's raw mode send?
 Raw mode starts with its receive filter closed to every ID but 7FF (firmware 1.2.2), so the filter has to be opened first.
 Order inside one raw session: open the filter to one eighth of the IDs at a time and listen without sending, then send one
-ordinary read (coolant temperature) whose answer proves the filter really opened. If broadcasts exist, timed prompts mark
+ordinary read (coolant temperature). An answer shows the filter was open to the engine's ID, and nothing about other IDs. If broadcasts exist, timed prompts mark
 pedal and lever use. Eighths, because every message at once may be more than Bluetooth can carry.
 
 This is NOT a passive test: raw mode is probably normal mode, so the scanner acknowledges messages even while it only
@@ -37,7 +37,9 @@ ACTIONS = [("brake", "PRESS and HOLD the BRAKE pedal"), ("clutch", "Release the 
            ("reverse", "Keep the clutch down and select REVERSE"), ("neutral", "Select NEUTRAL, then release the clutch"),
            ("accelerator", "PRESS and HOLD the ACCELERATOR pedal"), ("released", "Release everything")]
 FAULT_UNITS = ("TP1F", "TP03", "7E0")
-REPEATS = 3          # an ID must turn up this often before anything is sent to count as a broadcast
+MOMENT = 0.05        # messages closer together than this count as one arrival: Bluetooth delivers several at once
+MOMENTS = 4          # a periodic ID must arrive at this many separate moments ...
+STALL, UNEVEN = 0.3, 2.5   # ... with no silence, at either end or between, over 0.3 s or 2.5 average intervals
 BUSY = 150           # messages per second; above this only one eighth of the IDs is recorded during the pedal prompts
 
 
@@ -59,7 +61,9 @@ class RawTestAdapter(ObdElevenAdapter):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.frames: list[dict] = []
-        self.accepted = 0
+        self.accepted = self.requests = 0                        # requests: how many have completely left for the scanner
+        self.filter = None                                       # the confirmed filter, None while closed or changing
+        self.phase_start = 0.0
 
     def _check(self, payload, transport) -> None:
         if payload == OPEN_RAW or (self.raw_open and (payload == SEND_RAW or payload in FILTERS)):
@@ -76,7 +80,9 @@ class RawTestAdapter(ObdElevenAdapter):
                 self.accepted += 1
             elif payload[:2] == b"\x21\x00" and len(payload) >= 9 and int.from_bytes(payload[2:4], "little") == len(payload) - 4 \
                     and payload[8] == len(payload) - 9:
-                self.frames.append({"t": time.monotonic(), "phase": self.phase, "raw_line": self.records.raw_seq,
+                now = time.perf_counter()                        # finer than time.monotonic on Windows
+                self.frames.append({"t": now, "at": now - self.phase_start, "phase": self.phase, "raw_line": self.records.raw_seq,
+                                    "requests": self.requests, "filter": self.filter,
                                     "id": int.from_bytes(payload[4:8], "little") & 0x1FFFFFFF, "data": payload[9:]})
 
     async def close(self) -> None:
@@ -90,9 +96,11 @@ class RawTestAdapter(ObdElevenAdapter):
         return await self._command(CLOSE, None, 4.0) is not None
 
     async def set_filter(self, can_id: int, mask: int) -> bool:
+        self.filter = None
         for command in filter_commands(can_id, mask):
             if await self._command(command, None) is None:
                 return False
+        self.filter = can_id, mask
         return True
 
     async def leave_raw(self) -> bool:
@@ -125,7 +133,8 @@ class RawTestAdapter(ObdElevenAdapter):
         self._check(SEND_RAW, None)
         wire = next(w for key in range(0x80, 0x100) if len(w := framing.encode_with(SEND_RAW, key)) <= 40)
         self.records.raw("tx", payload=SEND_RAW.hex(), wire=wire.hex())
-        for part in (wire[:20], wire[20:]):
+        for number, part in enumerate((wire[:20], wire[20:])):
+            self.requests += number                              # complete only with the second part; nothing earlier can be its answer
             try:
                 await asyncio.wait_for(self.client.write_gatt_char(self.char, part, response=True), 5)
             except Exception as exc:
@@ -133,7 +142,11 @@ class RawTestAdapter(ObdElevenAdapter):
 
 
 def is_answer(frame: dict) -> bool:
-    """Exactly the engine's reply to the coolant request: 03 41 05 xx."""
+    """The engine's reply to the coolant request (03 41 05 xx), received after a request had completely left."""
+    return frame["requests"] > 0 and is_coolant(frame)
+
+
+def is_coolant(frame: dict) -> bool:
     return frame["id"] == 0x7E8 and len(frame["data"]) >= 4 and frame["data"][:3] == b"\x03\x41\x05"
 
 
@@ -172,15 +185,18 @@ async def faults(adapter) -> dict:
 
 
 async def raw_session(adapter, records, say) -> dict:
-    out = {"selected": False, "filter": None, "action_filter": None, "sends": 0, "accepted": 0, "answered": False, "closed": None, "seconds": {}}
+    out = {"selected": False, "filter": None, "action_filter": None, "sends": 0, "accepted": 0, "answered": False, "answer_filter": None, "closed": None, "seconds": {}}
 
     async def phase(name, seconds, until=None):
-        adapter.phase, started = name, time.monotonic()
+        adapter.phase, adapter.phase_start, started = name, time.perf_counter(), time.monotonic()
+        for f in adapter.frames:
+            if f["phase"] == name and early(f):                  # arrived as the filter opened, just before the clock started
+                f["at"] = f["t"] - adapter.phase_start
         records.observation(kind="phase", phase=name, raw_from=records.raw_seq + 1)
         await adapter.wait(seconds, until)
         out["seconds"][name] = round(out["seconds"].get(name, 0) + time.monotonic() - started, 3)
 
-    adapter.frames, adapter.accepted, adapter.current = [], 0, None
+    adapter.frames, adapter.accepted, adapter.requests, adapter.filter, adapter.current = [], 0, 0, None, None
     adapter.raw_open, adapter.raw_used, adapter.phase = True, True, "opening"
     try:
         out["selected"] = await adapter._command(OPEN_RAW, None) is not None
@@ -188,16 +204,16 @@ async def raw_session(adapter, records, say) -> dict:
             return out
         say("Raw mode open. Listening to one eighth of the IDs at a time, sending nothing ...")
         for n in range(8):
+            adapter.phase, seen = group(n << 8), len(adapter.frames)
             if not await adapter.set_filter(n << 8, SLICE):
                 out["filter"] = False
                 return out
-            seen = len(adapter.frames)
-            await phase(f"before sending {n}00-{n}FF", LISTEN)
+            await phase(group(n << 8), LISTEN)
             say(f"  IDs {n}00-{n}FF: {len(adapter.frames) - seen} messages")
         out["filter"] = True
         while out["sends"] < MAX_SENDS and not out["answered"]:
-            if out["sends"] and not await adapter.set_filter(0, EVERYTHING):
-                break
+            if out["sends"] and (not await adapter.set_filter(0, EVERYTHING) or any(map(is_answer, adapter.frames))):
+                break                                            # refused, or the first answer came late: send nothing more
             out["sends"] += 1
             say("Sending one coolant temperature request ...")
             adapter.phase, adapter.accepted = "after sending", 0
@@ -205,12 +221,16 @@ async def raw_session(adapter, records, say) -> dict:
             await phase("after sending", ANSWER, lambda: any(map(is_answer, adapter.frames)))
             out["answered"] = any(map(is_answer, adapter.frames))
             out["accepted"] += adapter.accepted
+        answer = next(filter(is_answer, adapter.frames), None)
+        out["answered"] = answer is not None
+        if answer and answer["filter"]:
+            out["answer_filter"] = filter_name(*answer["filter"])
         say("  the engine ANSWERED; nothing more will be sent" if out["answered"] else "  no answer")
-        if broadcasts(adapter.frames):
+        if broadcasts(adapter.frames, out["seconds"]):
             choice = action_filter(adapter.frames)
             if not await adapter.set_filter(*choice):
                 return out
-            out["action_filter"] = "all IDs" if choice[1] == EVERYTHING else f"{choice[0]:X}-{choice[0] + 0xFF:X}"
+            out["action_filter"] = filter_name(*choice)
             say("\nBROADCASTS FOUND. Follow these prompts; do not press any key on the laptop.")
             for name, text in ACTIONS:
                 say(f"  >>> {text}")
@@ -222,6 +242,10 @@ async def raw_session(adapter, records, say) -> dict:
     finally:
         out["closed"] = await adapter.leave_raw()
     return out
+
+
+def filter_name(can_id: int, mask: int) -> str:
+    return "all IDs" if mask == EVERYTHING else f"{can_id:03X}-{can_id + 0xFF:03X}"
 
 
 def early(frame: dict) -> bool:
@@ -239,17 +263,54 @@ def action_filter(frames: list[dict]) -> tuple[int, int]:
     return (0x200 if count[0x200] else max(count, key=count.get)), SLICE
 
 
-def broadcasts(frames: list[dict]) -> list[int]:
-    count = defaultdict(int)
+def timing(times: list[float], window: float) -> dict:
+    """Periodic = arrivals spread evenly over the whole listening window. Anything else, bursts included, is irregular."""
+    times, moments = sorted(times), []
+    for t in times:
+        if not moments or t - moments[-1] > MOMENT:
+            moments.append(t)
+    gaps = [b - a for a, b in zip(moments, moments[1:])]
+    mean = sum(gaps) / len(gaps) if gaps else None
+    silence = max([b - a for a, b in zip(times, times[1:])] + [times[0], window - times[-1]])
+    steady = len(moments) >= MOMENTS and silence <= max(STALL, UNEVEN * mean)
+    ms = lambda value: None if value is None else round(value * 1000)
+    return {"count": len(times), "moments": len(moments), "window_ms": ms(window), "first_ms": ms(times[0]), "last_ms": ms(times[-1]),
+            "average_between_moments_ms": ms(mean), "longest_silence_ms": ms(silence), "pattern": "periodic" if steady else "irregular"}
+
+
+def timings(frames: list[dict], seconds: dict, phase: str = "") -> dict[int, dict]:
+    """Per ID, from the window its own group was listened to (or from one named phase)."""
+    times = defaultdict(list)
     for f in frames:
-        if early(f):
-            count[f["id"]] += 1
-    return sorted(i for i, n in count.items() if n >= REPEATS)
+        if f["phase"] == (phase or group(f["id"])):
+            times[f["id"]].append(f["at"])
+    return {i: timing(t, seconds[phase or group(i)]) for i, t in sorted(times.items()) if (phase or group(i)) in seconds}
+
+
+def group(can_id: int) -> str:
+    return f"before sending {can_id >> 8:X}00-{can_id >> 8:X}FF"
+
+
+def broadcasts(frames: list[dict], seconds: dict) -> list[int]:
+    return [i for i, t in timings(frames, seconds).items() if t["pattern"] == "periodic"]
+
+
+def proof(session: dict) -> str:
+    """What an answer does and does not show about the receive filter."""
+    if not session["answered"]:
+        return "The scanner accepted the filter commands, but that was not confirmed by an answer."
+    if session["answer_filter"] == "all IDs":
+        return ("The answer came with the filter set to all IDs. It shows that 7E8 could get through that setting, "
+                "not that every ID could, nor that the eight separate groups worked.")
+    if session["answer_filter"]:
+        return (f"The answer proves only that {session['answer_filter']} was open to 7E8. For the other seven groups there is just the "
+                "scanner's word that it accepted the command.")
+    return "The answer came while the filter was being changed, so it does not show which setting was open."
 
 
 def conclude(session: dict, frames: list[dict], control: bool | None) -> dict:
     """Three separate answers. None of them is allowed to stand in for another."""
-    steady = broadcasts(frames)
+    steady = broadcasts(frames, session["seconds"])
     before = [f for f in frames if early(f)]
     late = [f for f in frames if not early(f) and not is_answer(f)]
     if not session["selected"]:
@@ -257,16 +318,18 @@ def conclude(session: dict, frames: list[dict], control: bool | None) -> dict:
     elif not session["filter"] and not steady:
         heard = ("UNKNOWN", "The scanner refused to open its receive filter, so it could not listen properly.")
     elif steady:
-        heard = ("YES", f"{len(steady)} message IDs repeated steadily before the test sent anything.")
+        heard = ("YES", f"{len(steady)} message IDs arrived evenly through their whole listening window, before the test sent anything.")
     elif before:
-        heard = ("UNCLEAR", "A few messages arrived before sending, but none repeated steadily. They could be leftovers of ordinary diagnostics.")
+        heard = ("UNCLEAR", "Messages arrived before sending, but none arrived evenly through its listening window. Bursts, slow messages and leftovers of ordinary diagnostics look like this. See the timing below.")
     elif late:
         heard = ("UNCLEAR", "Nothing arrived before sending, but messages other than the engine's answer came afterwards. The request may have caused them.")
     elif session["answered"]:
-        heard = ("NONE SEEN", "All eight groups of 11-bit IDs were listened to and stayed empty, and the engine's answer proves the receive filter was open.")
+        heard = ("NONE SEEN", "Only the engine's answer arrived. " + proof(session))
     else:
         heard = ("UNKNOWN", "Nothing at all was received, not even the engine's answer, so it is not known whether raw mode was hearing the car.")
-    if session["answered"]:
+    if session["answered"] and any(map(is_coolant, before)):
+        sends = ("UNCLEAR", "A coolant reply came after the request, but one had also arrived before it, so something else may be asking for it.")
+    elif session["answered"]:
         sends = ("YES", "The engine answered a message sent in raw mode, so this mode is not silent.")
     elif session["selected"] and session["accepted"] and control:
         sends = ("NOT SHOWN", "The scanner took the message but no answer came. That can mean silent, a wrong speed or a lost message. It is not proof of silence.")
@@ -280,11 +343,12 @@ def table(frames: list[dict], seconds: dict) -> list[str]:
     ids = defaultdict(list)
     for f in frames:
         ids[f["id"]].append(f)
-    out = [f"{'ID':>8}  {'total':>6}  {'before sending':>14}  {'per second':>10}  different values"]
+    out = [f"{'ID':>8}  {'total':>6}  {'before sending':>14}  {'moments':>7}  {'average gap':>11}  {'longest silence':>15}  {'pattern':>9}  different values"]
+    known = timings(frames, seconds)
     for can_id, rows in sorted(ids.items()):
-        count = sum(map(early, rows))
-        heard = seconds.get(f"before sending {can_id >> 8:X}00-{can_id >> 8:X}FF", 0)
-        out.append(f"{can_id:>8X}  {len(rows):>6}  {count:>14}  {count / heard if heard else 0:>10.1f}  {len({f['data'] for f in rows})}")
+        t = known.get(can_id)
+        when = f"{t['moments']:>7}  {t['average_between_moments_ms'] or 0:>8} ms  {t['longest_silence_ms']:>12} ms  {t['pattern']:>9}" if t else f"{'-':>7}  {'-':>11}  {'-':>15}  {'-':>9}"
+        out.append(f"{can_id:>8X}  {len(rows):>6}  {sum(map(early, rows)):>14}  {when}  {len({f['data'] for f in rows})}")
     return out
 
 
@@ -308,7 +372,11 @@ async def run(adapter, records, say=print) -> tuple[dict, str]:
         session = await raw_session(adapter, records, say)
         frames = adapter.frames
         for f in frames:
-            records.observation(kind="can", id=f"{f['id']:X}", data=f["data"].hex(), phase=f["phase"], mono=round(f["t"], 4), raw_line=f["raw_line"])
+            records.observation(kind="can", id=f"{f['id']:X}", data=f["data"].hex(), phase=f["phase"], at_ms=round(f["at"] * 1000, 1),
+                                requests_sent=f["requests"], filter=filter_name(*f["filter"]) if f["filter"] else None, raw_line=f["raw_line"])
+        for name in ("", "listening again"):
+            for can_id, evidence in timings(frames, session["seconds"], name).items():
+                records.observation(kind="timing", id=f"{can_id:X}", phase=name or group(can_id), **evidence)
         records.observation(kind="raw_session", **session)
         control = after = None
         if session["closed"]:                                    # never mix ordinary diagnostics with an open raw mode
@@ -328,9 +396,10 @@ async def run(adapter, records, say=print) -> tuple[dict, str]:
                   ("silent_setting", "Is there a separate silent setting?"))
         lines = [f"{title}  {result[key][0]}\n    {result[key][1]}" for key, title in titles]
         lines += ["", f"Firmware tested: {info['firmware'] or 'not reported'}   Battery before raw mode: {volts} V",
+                  "How the filter commands work is known from firmware 1.2.2 only.",
                   f"Requests sent in raw mode: {session['sends']}   Listening time: {sum(session['seconds'].values()):.0f} s, of which {sum(v for k, v in session['seconds'].items() if k.startswith('before')):.0f} s before sending",
-                  "Receive filter opened: " + ("accepted by the scanner" if session["filter"] else "NO") +
-                  (f"; pedal prompts recorded {session['action_filter']}" if session["action_filter"] else ""),
+                  "Receive filter: " + (proof(session) if session["filter"] else "NOT opened"),
+                  *([f"Pedal prompts recorded: {session['action_filter']}"] if session["action_filter"] else []),
                   "Raw mode closed: " + ("confirmed" if session["closed"] else "NOT CONFIRMED. Ordinary diagnostics were not run. UNPLUG the scanner for 10 seconds."),
                   "Ordinary reading afterwards: " + ("not tried" if control is None else "works" if control else "FAILED. Unplug the scanner for 10 seconds."),
                   "Faults in gateway, ABS and engine: " + ("not checked afterwards" if after is None else "no change" if not changes else "; ".join(changes))]

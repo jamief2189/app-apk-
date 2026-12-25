@@ -101,7 +101,7 @@ class RawTests(Case):
             return self.client
         records = Records(self.folder)
         self.addCleanup(records.close)
-        with mock.patch.multiple(raw_test, SETTLE=0.02, LISTEN=0.08, ANSWER=0.1, AFTER=0.1, QUIET=0.05, GET_READY=0.02, HOLD=0.05):
+        with mock.patch.multiple(raw_test, SETTLE=0.02, LISTEN=0.15, MOMENT=0.005, ANSWER=0.1, AFTER=0.1, QUIET=0.05, GET_READY=0.02, HOLD=0.05):
             adapter = (adapter_class or raw_test.RawTestAdapter)(connect, records, setup_timeout=0.15)
             result, self.text = asyncio.run(raw_test.run(adapter, records, say=lambda _t: None))
         self.assertEqual(self.client.trouble, [])
@@ -134,6 +134,48 @@ class RawTests(Case):
     def test_second_request_only_when_the_first_is_lost(self):
         self.assertEqual(self.check(ignore_first=True), (("NONE SEEN", "YES", "NOT TESTED"), 2))
 
+    def test_coolant_reply_from_before_the_request_never_counts(self):
+        self.assertEqual(self.check(stale=True, answers=False), (("UNCLEAR", "NOT SHOWN", "NOT TESTED"), 2))
+        self.assertIn("not confirmed by an answer", self.text)
+
+    def test_coolant_replies_both_before_and_after_are_unclear(self):
+        self.assertEqual(self.check(stale=True), (("UNCLEAR", "UNCLEAR", "NOT TESTED"), 1))
+
+    def test_a_frame_only_counts_once_the_request_has_gone(self):
+        from tiguan_survey.raw_test import is_answer
+        frame = {"id": 0x7E8, "data": bytes.fromhex("0341053100000000"), "requests": 0}
+        self.assertFalse(is_answer(frame))
+        self.assertTrue(is_answer({**frame, "requests": 1}))
+
+    def test_a_burst_is_not_a_broadcast(self):
+        self.assertEqual(self.check(once=(0x300,) * 20)[0][0], "UNCLEAR")
+        timing = [o for o in read_lines(self.folder / "observations.jsonl") if o["kind"] == "timing"]
+        self.assertEqual([(o["id"], o["count"], o["pattern"]) for o in timing if o["id"] == "300"], [("300", 20, "irregular")])
+
+    def test_timing_rule(self):
+        from tiguan_survey.raw_test import timing
+        pattern = lambda times: timing(times, 3.0)["pattern"]
+        every = lambda step, start=0.0, stop=3.0: [start + step * k for k in range(int((stop - start) / step + 0.999))]
+        jitter = [t + (0.04 if k % 3 else 0) for k, t in enumerate(every(0.1))]
+        batched = [round(t / 0.06 + 0.5) * 0.06 for t in every(0.01)]            # Bluetooth delivers several at once
+        for name, times in {"10 ms": every(0.01), "20 ms": every(0.02), "100 ms": every(0.1), "500 ms": every(0.5, 0.2), "jitter": jitter,
+                            "batched": batched, "one short stall": [t for t in every(0.02) if not 1.0 < t < 1.25]}.items():
+            with self.subTest(name):
+                self.assertEqual(pattern(times), "periodic")
+        for name, times in {"one": [1.0], "burst": every(0.005, 1.0, 1.2), "burst at the start": every(0.01, 0.0, 0.4), "two bursts": every(0.01, 0.0, 0.2) + every(0.01, 2.5, 2.7),
+                            "burst and a straggler": [0.0, 0.01, 0.02, 0.03, 2.9], "pairs": [0, 0.01, 1, 1.01, 2, 2.01], "stops halfway": every(0.05, 0.0, 1.5),
+                            "starts halfway": every(0.05, 1.5), "three only": [0.1, 1.1, 2.1]}.items():
+            with self.subTest(name):
+                self.assertEqual(pattern(times), "irregular")
+
+    def test_an_answer_is_only_claimed_to_prove_its_own_filter(self):
+        self.check()
+        self.assertIn("proves only that 700-7FF was open to 7E8", self.text)
+        self.assertIn("other seven groups", self.text)
+        self.assertNotIn("proves the receive filter was open", self.text)
+        self.check(ignore_first=True)
+        self.assertIn("with the filter set to all IDs", self.text)
+
     def test_closed_filter_is_never_reported_as_no_broadcasts(self):
         """What happened on the car: raw mode opened, but its filter hid the broadcasts and the engine's answer."""
         self.assertEqual(self.check(broadcasts=(0x1A0,), filter_works=False), (("UNKNOWN", "NOT SHOWN", "NOT TESTED"), 2))
@@ -145,7 +187,7 @@ class RawTests(Case):
         from tiguan_survey import raw_test
         for can_id in range(0x800):
             self.assertEqual(sum(not (can_id ^ n << 8) & raw_test.SLICE for n in range(8)), 1)
-        frames = lambda n: [{"phase": "before sending 200-2FF", "id": i, "data": b""} for i in (0x1A0, 0x280) for _ in range(n)]
+        frames = lambda n: [{"phase": "before sending 200-2FF", "id": i, "data": b"", "requests": 0} for i in (0x1A0, 0x280) for _ in range(n)]
         self.assertEqual(raw_test.action_filter(frames(100)), (0, 0))
         self.assertEqual(raw_test.action_filter(frames(1000)), (0x200, 0x700))
 

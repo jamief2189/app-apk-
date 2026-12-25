@@ -70,15 +70,20 @@ probably normal mode, so the scanner acknowledges messages even while it only li
 5. If broadcasts were found, prompts for pedals and reverse. Otherwise listens to all IDs for 5 more seconds.
 6. Closes raw mode. Ordinary diagnostics and the fault comparison run only if closing is confirmed.
 
+Only a coolant reply received after the request has completely left counts as an answer. `observations.jsonl` keeps the
+timing evidence for every ID: arrivals, separate moments, average gap, longest silence and the resulting pattern. The filter
+commands are known from firmware 1.2.2; their effect on other versions is unverified.
+
 Car parked, handbrake on, neutral, ignition on, engine off, driver's seat. Type `TEST` to start.
 
 | Question | Answer | Meaning |
 |---|---|---|
-| Broadcasts at the socket? | YES | IDs repeated steadily before anything was sent |
-| | NONE SEEN | Every 11-bit ID was listened to; only the engine's answer arrived |
-| | UNCLEAR | Something arrived that the test or ordinary diagnostics may have caused |
+| Broadcasts at the socket? | YES | At least one ID arrived evenly through its whole 3-second window, before anything was sent |
+| | NONE SEEN | Only the engine's answer arrived. It proves the filter was open to the engine's ID only; for the other groups there is just the scanner's acknowledgement |
+| | UNCLEAR | Bursts, slow or uneven messages, or something the test or ordinary diagnostics may have caused |
 | | UNKNOWN | Nothing was received at all, so raw mode may not have been hearing the car |
 | Can raw mode send? | YES | The engine answered, so this mode is not silent |
+| | UNCLEAR | A coolant reply came, but one had also arrived before the request |
 | | NOT SHOWN | No answer. Not proof of silence |
 | | UNKNOWN | The sending check did not run properly |
 | Separate silent setting? | NOT TESTED | Always. None is known, and commands are not guessed on a real scanner |

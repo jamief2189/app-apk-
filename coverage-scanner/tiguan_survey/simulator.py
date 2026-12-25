@@ -152,10 +152,11 @@ class RawSimulatedClient(SimulatedClient):
     """For raw_test only: also has a raw mode. late = broadcasts start only after the request; stuck = raw mode never closes.
     Like the real 1.2.2 firmware, raw mode starts with its receive filter closed to everything but 7FF."""
 
-    def __init__(self, car, answers=True, broadcasts=(), once=(), late=False, refuse_raw=False, stuck=False, ignore_first=False, filter_works=True, refuse_filter=False, **kwargs):
+    def __init__(self, car, answers=True, broadcasts=(), once=(), late=False, refuse_raw=False, stuck=False, ignore_first=False, filter_works=True, refuse_filter=False, stale=False, **kwargs):
         super().__init__(car, **kwargs)
         self.answers, self.broadcasts, self.once, self.late = answers, broadcasts, once, late
         self.refuse_raw, self.stuck, self.ignore_first, self.requests = refuse_raw, stuck, ignore_first, 0
+        self.stale = stale                                       # a coolant reply is already there before the request
         self.filter_works, self.refuse_filter, self.pending, self.filter = filter_works, refuse_filter, 0x7FF, (0x7FF, 0x7FF)
         self.stream, self.task, self.trouble = framing.FrameReader(), None, []
 
@@ -191,6 +192,8 @@ class RawSimulatedClient(SimulatedClient):
             if p[1] == 2:
                 for can_id in self.once:
                     self._frame(can_id, b"\xa8")
+                if self.stale and self.filter[0] == 0x700:
+                    self._frame(0x7E8, b"\x03\x41\x05\x31" + bytes(4))
             return
         if self.kind == "raw" and p not in (b"\x20\x00", bytes.fromhex("210d00e0070000080201050000000000")):
             self.trouble.append(p.hex())                         # ordinary diagnostics while raw mode is open
