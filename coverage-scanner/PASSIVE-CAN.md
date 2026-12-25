@@ -21,14 +21,21 @@ No reply reports the mode, and a silent and a normal receiver look the same over
 
 `tools/check_silent_can.py` repeats the settings check on any image.
 
+## The receive filter (1.2.2)
+`20 01` starts with a receive filter that passes only ID 7FF, so raw mode hears neither broadcasts nor an engine's answer
+until it is opened: `22 01 00 <mask u32>` then `22 02 00 00 <id u32>`; zero and zero pass every 11-bit ID. Closing raw mode
+drops the setting. The CAN speed after `20 01` is the one ordinary diagnostics use. The public emulator does not apply
+filters, so earlier emulator runs wrongly showed messages arriving. `21 00` after a raw send does not prove that the
+message left: the firmware gives it even when the emulated controller never sends.
+
 ## Does the socket carry broadcast messages?
-Not established. A hint: 206 captures from the real car briefly open raw CAN (about 16 ms each, 3.2 s in all) and none
-contains an unrequested message. It is weak evidence: in the emulator only 5 of 20 windows that short delivered a frame,
-and it assumes 1.0.5 passes messages on in raw mode as 1.2.2 does.
+Not established. The first test on the real adapter (firmware 1.0.5, 25 December 2026) heard nothing, not even an answer
+from the engine, with no new faults in the three units compared. With the filter applied, the 1.2.2 image behaves exactly
+the same, so that test says nothing about the socket. Nor do the 206 short raw openings in older captures.
 
 ## Testing the real adapter
 The owner has since approved one raw CAN session on the real adapter without proof of silence. `tiguan_survey/raw_test.py`
-(see README) listens first, sends one ordinary read, and answers separately: do broadcasts arrive, can raw mode send, and
+(see README) opens the filter, listens first, sends one ordinary read, and answers separately: do broadcasts arrive, can raw mode send, and
 is there a silent setting (always "not tested"). An answer from the engine proves raw mode is not silent; no answer
 proves nothing.
 

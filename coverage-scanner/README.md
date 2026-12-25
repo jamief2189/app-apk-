@@ -64,9 +64,10 @@ probably normal mode, so the scanner acknowledges messages even while it only li
 
 1. Checks: battery at least 12.0 V, engine speed and road speed complete and exactly zero, fault lists read.
 2. Closes ordinary diagnostics, waits 6 seconds, checks the battery again.
-3. Opens raw mode and listens for 3 seconds, sending nothing.
+3. Opens raw mode and its receive filter, one eighth of the IDs at a time, listening 3 seconds to each and sending nothing.
+   The filter lasts only until raw mode closes. No CAN speed is set.
 4. Sends one coolant-temperature request. A second only if the first gets no answer. Never more.
-5. Listens for 10 more seconds if anything was heard. If broadcasts were found, prompts for pedals and reverse.
+5. If broadcasts were found, prompts for pedals and reverse. Otherwise listens to all IDs for 5 more seconds.
 6. Closes raw mode. Ordinary diagnostics and the fault comparison run only if closing is confirmed.
 
 Car parked, handbrake on, neutral, ignition on, engine off, driver's seat. Type `TEST` to start.
@@ -74,7 +75,7 @@ Car parked, handbrake on, neutral, ignition on, engine off, driver's seat. Type 
 | Question | Answer | Meaning |
 |---|---|---|
 | Broadcasts at the socket? | YES | IDs repeated steadily before anything was sent |
-| | NONE SEEN | Raw mode received the engine's answer and nothing else |
+| | NONE SEEN | Every 11-bit ID was listened to; only the engine's answer arrived |
 | | UNCLEAR | Something arrived that the test or ordinary diagnostics may have caused |
 | | UNKNOWN | Nothing was received at all, so raw mode may not have been hearing the car |
 | Can raw mode send? | YES | The engine answered, so this mode is not silent |

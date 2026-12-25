@@ -149,15 +149,19 @@ class SimulatedClient:
 
 
 class RawSimulatedClient(SimulatedClient):
-    """For raw_test only: also has a raw mode. late = broadcasts start only after the request; stuck = raw mode never closes."""
+    """For raw_test only: also has a raw mode. late = broadcasts start only after the request; stuck = raw mode never closes.
+    Like the real 1.2.2 firmware, raw mode starts with its receive filter closed to everything but 7FF."""
 
-    def __init__(self, car, answers=True, broadcasts=(), once=(), late=False, refuse_raw=False, stuck=False, ignore_first=False, **kwargs):
+    def __init__(self, car, answers=True, broadcasts=(), once=(), late=False, refuse_raw=False, stuck=False, ignore_first=False, filter_works=True, refuse_filter=False, **kwargs):
         super().__init__(car, **kwargs)
         self.answers, self.broadcasts, self.once, self.late = answers, broadcasts, once, late
         self.refuse_raw, self.stuck, self.ignore_first, self.requests = refuse_raw, stuck, ignore_first, 0
+        self.filter_works, self.refuse_filter, self.pending, self.filter = filter_works, refuse_filter, 0x7FF, (0x7FF, 0x7FF)
         self.stream, self.task, self.trouble = framing.FrameReader(), None, []
 
     def _frame(self, can_id, data):
+        if (can_id ^ self.filter[0]) & self.filter[1]:
+            return
         body = can_id.to_bytes(4, "little") + bytes([len(data)]) + data
         self._send(b"\x21\x00" + len(body).to_bytes(2, "little") + body)
 
@@ -175,6 +179,19 @@ class RawSimulatedClient(SimulatedClient):
         if not bodies:
             return                                               # first half of a message sent in two writes
         p = framing.decode_body(bodies[0])
+        if self.kind == "raw" and p[0] == 0x22 and p[1] in (1, 2):
+            self.sent.append(p)
+            if self.refuse_filter:
+                return self._send(b"\x22\xff")
+            if p[1] == 1:
+                self.pending = int.from_bytes(p[3:], "little")
+            elif self.filter_works:
+                self.filter = (int.from_bytes(p[4:], "little"), self.pending)
+            self._send(b"\x22\x00")
+            if p[1] == 2:
+                for can_id in self.once:
+                    self._frame(can_id, b"\xa8")
+            return
         if self.kind == "raw" and p not in (b"\x20\x00", bytes.fromhex("210d00e0070000080201050000000000")):
             self.trouble.append(p.hex())                         # ordinary diagnostics while raw mode is open
         if self.kind == "raw" and p == b"\x20\x00" and self.stuck:
@@ -186,10 +203,8 @@ class RawSimulatedClient(SimulatedClient):
         if p == b"\x20\x01":
             if self.refuse_raw:
                 return self._send(b"\x20\xff")
-            self.kind = "raw"
+            self.kind, self.filter = "raw", (0x7FF, 0x7FF)
             self._send(b"\x20\x00")
-            for can_id in self.once:
-                self._frame(can_id, b"\xa8")
             if not self.late:
                 self.task = asyncio.ensure_future(self._broadcast())
             return

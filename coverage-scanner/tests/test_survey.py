@@ -101,7 +101,7 @@ class RawTests(Case):
             return self.client
         records = Records(self.folder)
         self.addCleanup(records.close)
-        with mock.patch.multiple(raw_test, SETTLE=0.02, BEFORE=0.15, ANSWER=0.1, AFTER=0.1, QUIET=0.05, GET_READY=0.02, HOLD=0.05):
+        with mock.patch.multiple(raw_test, SETTLE=0.02, LISTEN=0.08, ANSWER=0.1, AFTER=0.1, QUIET=0.05, GET_READY=0.02, HOLD=0.05):
             adapter = (adapter_class or raw_test.RawTestAdapter)(connect, records, setup_timeout=0.15)
             result, self.text = asyncio.run(raw_test.run(adapter, records, say=lambda _t: None))
         self.assertEqual(self.client.trouble, [])
@@ -115,8 +115,8 @@ class RawTests(Case):
 
     def test_broadcasts_are_heard_before_anything_is_sent(self):
         self.assertEqual(self.check(broadcasts=(0x1A0, 0x280)), (("YES", "YES", "NOT TESTED"), 1))
-        phases = [o["phase"] for o in read_lines(self.folder / "observations.jsonl") if o["kind"] == "can" and o["id"] == "1A0"]
-        self.assertGreaterEqual(phases.count("before sending"), 5)
+        phases = [o["phase"] for o in read_lines(self.folder / "observations.jsonl") if o["kind"] == "can"]
+        self.assertGreaterEqual(phases.count("before sending 100-1FF"), 3)
         self.assertIn("action: brake", phases)
 
     def test_broadcasts_without_an_answer(self):
@@ -133,6 +133,21 @@ class RawTests(Case):
 
     def test_second_request_only_when_the_first_is_lost(self):
         self.assertEqual(self.check(ignore_first=True), (("NONE SEEN", "YES", "NOT TESTED"), 2))
+
+    def test_closed_filter_is_never_reported_as_no_broadcasts(self):
+        """What happened on the car: raw mode opened, but its filter hid the broadcasts and the engine's answer."""
+        self.assertEqual(self.check(broadcasts=(0x1A0,), filter_works=False), (("UNKNOWN", "NOT SHOWN", "NOT TESTED"), 2))
+
+    def test_refused_filter_sends_nothing(self):
+        self.assertEqual(self.check(broadcasts=(0x1A0,), refuse_filter=True), (("UNKNOWN", "UNKNOWN", "NOT TESTED"), 0))
+
+    def test_every_id_is_covered_and_heavy_traffic_is_narrowed(self):
+        from tiguan_survey import raw_test
+        for can_id in range(0x800):
+            self.assertEqual(sum(not (can_id ^ n << 8) & raw_test.SLICE for n in range(8)), 1)
+        frames = lambda n: [{"phase": "before sending 200-2FF", "id": i, "data": b""} for i in (0x1A0, 0x280) for _ in range(n)]
+        self.assertEqual(raw_test.action_filter(frames(100)), (0, 0))
+        self.assertEqual(raw_test.action_filter(frames(1000)), (0x200, 0x700))
 
     def test_refused_raw_mode_sends_nothing(self):
         self.assertEqual(self.check(refuse_raw=True), (("UNKNOWN", "UNKNOWN", "NOT TESTED"), 0))
@@ -185,9 +200,12 @@ class RawTests(Case):
         adapter = raw_test.RawTestAdapter(None, None)
         with self.assertRaises(policy.Refused):
             adapter._check(raw_test.SEND_RAW, None)               # raw mode is not open
+        with self.assertRaises(policy.Refused):
+            adapter._check(bytes.fromhex("22010000070000"), None)
         adapter.raw_open = True
         adapter._check(raw_test.SEND_RAW, None)
-        for payload in ("220003", "220103000000", "2007", "2004", "210d00e0070000080314ffffff000000", "210d00df070000080201050000000000"):
+        adapter._check(bytes.fromhex("22010000070000"), None)
+        for payload in ("2201010007000000", "2202010000010000", "2203", "220003", "220103000000", "2007", "2004", "210d00e0070000080314ffffff000000", "210d00df070000080201050000000000"):
             with self.subTest(payload), self.assertRaises(policy.Refused):
                 adapter._check(bytes.fromhex(payload), None)
 
